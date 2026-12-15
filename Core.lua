@@ -1,0 +1,1572 @@
+-- ScheduleWoW v0.2: Core data model, v0.1->v0.2 migration, CRUD, conditional merge,
+-- automatic pruning, player metadata, class colors, and raid-aware group invitation.
+local ADDON, ns = ...
+local L = ns.L
+
+ns.VERSION = "0.4.0"
+ns.SCHEMA_VERSION = 2
+ns.PREFIX = "SchedWoW" -- Addon message prefix (max 16 chars)
+ns.LOGO = "Interface\\AddOns\\" .. ADDON .. "\\Media\\Logo" -- 64x64 TGA (addon list, minimap button)
+
+-- Activity categories bitmask
+ns.CAT_EXP = 1
+ns.CAT_DUNGEONS = 2
+ns.CAT_RAIDS = 4
+ns.ALL_CATS = 7
+ns.CATS = {
+    { bit = ns.CAT_EXP,      label = "EXP",      short = "EXP_SHORT" },
+    { bit = ns.CAT_DUNGEONS, label = "DUNGEONS", short = "DUNGEONS_SHORT" },
+    { bit = ns.CAT_RAIDS,    label = "RAIDS",    short = "RAIDS_SHORT" },
+}
+
+-- Roles bitmask
+ns.ROLE_TANK = 1
+ns.ROLE_HEAL = 2
+ns.ROLE_DPS  = 4
+ns.ALL_ROLES = 7
+ns.ROLES = {
+    {
+        bit = ns.ROLE_TANK, key = "TANK", label = "ROLE_TANK", short = "ROLE_TANK_SHORT",
+        atlas = "roleicon-tiny-tank",
+        texCoords = { 0, 19 / 64, 22 / 64, 41 / 64 },
+        inlineCoords = "0:19:22:41",
+    },
+    {
+        bit = ns.ROLE_HEAL, key = "HEAL", label = "ROLE_HEAL", short = "ROLE_HEAL_SHORT",
+        atlas = "roleicon-tiny-healer",
+        texCoords = { 20 / 64, 39 / 64, 1 / 64, 20 / 64 },
+        inlineCoords = "20:39:1:20",
+    },
+    {
+        bit = ns.ROLE_DPS, key = "DPS", label = "ROLE_DPS", short = "ROLE_DPS_SHORT",
+        atlas = "roleicon-tiny-dps",
+        texCoords = { 20 / 64, 39 / 64, 22 / 64, 41 / 64 },
+        inlineCoords = "20:39:22:41",
+    },
+}
+
+ns.ROLE_TEXTURE = "Interface\\LFGFrame\\UI-LFG-ICON-PORTRAITROLES"
+
+-- Timing & validation limits
+ns.QUARTER = 15 * 60
+ns.MAX_AHEAD = 30 * 86400
+ns.MAX_LEN = 48 * 3600
+ns.MAX_EVENT_LEN = 24 * 3600
+ns.KEEP_AFTER_END = 3600
+
+-- DST-safe wall-clock helpers: `dayTs + minutes * 60` is off by an hour on the two
+-- daylight-saving days, so UI code converts through the calendar table instead.
+-- ns.WallClock: timestamp of `minutes` wall-clock minutes after local midnight of dayTs's date
+-- (values >= 1440 roll over to the next date).
+function ns.WallClock(dayTs, minutes)
+    local t = date("*t", dayTs)
+    t.hour, t.min, t.sec, t.isdst = 0, math.floor(minutes or 0), 0, nil
+    return time(t)
+end
+
+-- ns.MinuteOfDay: wall-clock minutes from local midnight of dayTs's date to ts (may be < 0 or >= 1440).
+function ns.MinuteOfDay(ts, dayTs)
+    local t = date("*t", ts)
+    local base = date("*t", dayTs)
+    base.hour, base.min, base.sec, base.isdst = 0, 0, 0, nil
+    local d0 = time(base)
+    local mid = date("*t", ts)
+    mid.hour, mid.min, mid.sec, mid.isdst = 0, 0, 0, nil
+    local days = math.floor((time(mid) - d0) / 86400 + 0.5)
+    return days * 1440 + t.hour * 60 + t.min + ((t.sec or 0) >= 30 and 1 or 0)
+end
+-- Relayed (third-party) records may not claim a rev further ahead of server time than this:
+-- without a cap, one forged far-future rev would beat every later edit by the real owner.
+ns.MAX_RELAY_REV_SKEW = 300
+-- Storage quotas per author (live records + tombstones, until pruned): a guildmate cannot fill
+-- everyone's SavedVariables. Far above normal use (slots only exist up to 30 days ahead).
+ns.MAX_SLOTS_PER_AUTHOR = 300
+ns.MAX_EVENTS_PER_AUTHOR = 60
+ns.MAX_RSVPS_PER_PLAYER = 200
+ns.MAX_CUSTOM_TEXT = 40
+ns.MAX_TITLE_LEN = 40
+ns.MAX_NOTE_LEN = 100
+
+local VALID_RSVP_STATUS = { yes = true, maybe = true, no = true }
+
+local FALLBACK_CLASS_COLORS = {
+    WARRIOR     = { 0.78, 0.61, 0.43 },
+    PALADIN     = { 0.96, 0.55, 0.73 },
+    HUNTER      = { 0.67, 0.83, 0.45 },
+    ROGUE       = { 1.00, 0.96, 0.41 },
+    PRIEST      = { 1.00, 1.00, 1.00 },
+    DEATHKNIGHT = { 0.77, 0.12, 0.23 },
+    SHAMAN      = { 0.00, 0.44, 0.87 },
+    MAGE        = { 0.25, 0.78, 0.92 },
+    WARLOCK     = { 0.53, 0.53, 0.93 },
+    MONK        = { 0.00, 1.00, 0.59 },
+    DRUID       = { 1.00, 0.49, 0.04 },
+    DEMONHUNTER = { 0.64, 0.19, 0.79 },
+    EVOKER      = { 0.20, 0.58, 0.50 },
+}
+
+local interface = GetBuildInfo and select(4, GetBuildInfo()) or 16001
+ns.IS_FOREVER = interface >= 16000 and interface < 20000
+
+---------------------------------------------------------------------------
+-- Utilities
+---------------------------------------------------------------------------
+function ns.Print(msg)
+    print("|cffd4a74aScheduleWoW|r : " .. tostring(msg))
+end
+
+function ns.HasBit(mask, b)
+    if not mask or not b then return false end
+    return bit.band(mask, b) ~= 0
+end
+
+function ns.CountBits(mask)
+    local n = 0
+    if ns.HasBit(mask, 1) then n = n + 1 end
+    if ns.HasBit(mask, 2) then n = n + 1 end
+    if ns.HasBit(mask, 4) then n = n + 1 end
+    return n
+end
+
+function ns.PrimaryRoleBit(rolesMask)
+    if ns.HasBit(rolesMask, ns.ROLE_TANK) then return ns.ROLE_TANK end
+    if ns.HasBit(rolesMask, ns.ROLE_HEAL) then return ns.ROLE_HEAL end
+    if ns.HasBit(rolesMask, ns.ROLE_DPS)  then return ns.ROLE_DPS end
+    return 0
+end
+
+-- UTF-8 safe truncation to maxChars codepoints.
+function ns.TruncateUTF8(str, maxChars)
+    if type(str) ~= "string" then return "" end
+    if not maxChars or maxChars <= 0 then return "" end
+    local i, len, chars = 1, #str, 0
+    while i <= len do
+        if chars >= maxChars then
+            return str:sub(1, i - 1)
+        end
+        local b = str:byte(i)
+        if b < 128 then
+            i = i + 1
+        elseif b < 224 then
+            i = i + 2
+        elseif b < 240 then
+            i = i + 3
+        else
+            i = i + 4
+        end
+        chars = chars + 1
+    end
+    return str
+end
+
+function ns.SanitizeText(str, maxChars)
+    if type(str) ~= "string" then return "" end
+    local s = str:gsub("[\r\n\t]+", " ")
+    -- Neutralize WoW escape sequences (|T textures, |H links, |c colors...) coming from
+    -- peers. EditBoxes return a typed pipe as "||", so collapse any run of pipes first.
+    s = s:gsub("|+", "/")
+    s = s:gsub("^%s+", ""):gsub("%s+$", "")
+    if maxChars then
+        s = ns.TruncateUTF8(s, maxChars)
+    end
+    return s
+end
+
+function ns.CatsText(mask, short)
+    local parts = {}
+    for _, c in ipairs(ns.CATS) do
+        if ns.HasBit(mask, c.bit) then
+            parts[#parts + 1] = L[short and c.short or c.label]
+        end
+    end
+    return table.concat(parts, ", ")
+end
+
+function ns.RolesText(mask, short)
+    local parts = {}
+    for _, role in ipairs(ns.ROLES) do
+        if ns.HasBit(mask, role.bit) then
+            parts[#parts + 1] = L[short and role.short or role.label]
+        end
+    end
+    return table.concat(parts, "/")
+end
+
+-- Uses Blizzard atlas when available, with safe fallback to LFG role texture sheet.
+local atlasChecked, hasRoleAtlas = false, false
+function ns.HasRoleAtlas()
+    if not atlasChecked then
+        atlasChecked = true
+        if C_Texture and C_Texture.GetAtlasInfo then
+            hasRoleAtlas = C_Texture.GetAtlasInfo("roleicon-tiny-tank") ~= nil
+        else
+            hasRoleAtlas = false
+        end
+    end
+    return hasRoleAtlas
+end
+
+function ns.ApplyRoleTexture(tex, roleBit)
+    local info
+    for _, r in ipairs(ns.ROLES) do
+        if r.bit == roleBit then info = r break end
+    end
+    if not info then return end
+    if ns.HasRoleAtlas() and tex.SetAtlas then
+        tex:SetAtlas(info.atlas, false)
+    else
+        tex:SetTexture(ns.ROLE_TEXTURE)
+        local c = info.texCoords
+        tex:SetTexCoord(c[1], c[2], c[3], c[4])
+    end
+end
+
+function ns.RoleIconsInline(rolesMask, size)
+    size = size or 14
+    local parts = {}
+    local useAtlas = ns.HasRoleAtlas()
+    for _, r in ipairs(ns.ROLES) do
+        if ns.HasBit(rolesMask, r.bit) then
+            if useAtlas then
+                parts[#parts + 1] = string.format("|A:%s:%d:%d|a", r.atlas, size, size)
+            else
+                parts[#parts + 1] = string.format("|T%s:%d:%d:0:0:64:64:%s|t", ns.ROLE_TEXTURE, size, size, r.inlineCoords)
+            end
+        end
+    end
+    return table.concat(parts, " ")
+end
+
+-- Auto-captured player metadata (class token & level)
+function ns.GetPlayerMeta()
+    local classToken = ""
+    if UnitClass then
+        local _, token = UnitClass("player")
+        if type(token) == "string" then classToken = token:upper() end
+    end
+    local level = (UnitLevel and tonumber(UnitLevel("player"))) or 0
+    if level < 0 then level = 0 end
+    return classToken, level
+end
+
+function ns.GetClassColorRGB(classToken)
+    if type(classToken) == "string" and classToken ~= "" then
+        local token = classToken:upper()
+        if C_ClassColor and C_ClassColor.GetClassColor then
+            local c = C_ClassColor.GetClassColor(token)
+            if c then return c.r, c.g, c.b end
+        end
+        if RAID_CLASS_COLORS and RAID_CLASS_COLORS[token] then
+            local c = RAID_CLASS_COLORS[token]
+            return c.r, c.g, c.b
+        end
+        local fb = FALLBACK_CLASS_COLORS[token]
+        if fb then return fb[1], fb[2], fb[3] end
+    end
+    return 0.90, 0.90, 0.90
+end
+
+function ns.GetClassColorHex(classToken)
+    local r, g, b = ns.GetClassColorRGB(classToken)
+    return string.format("%02x%02x%02x", math.floor(r * 255 + 0.5), math.floor(g * 255 + 0.5), math.floor(b * 255 + 0.5))
+end
+
+function ns.FormatPlayerName(name, classToken, level)
+    local hex = ns.GetClassColorHex(classToken)
+    local colored = "|cff" .. hex .. tostring(name or "?") .. "|r"
+    if level and level > 0 then
+        return "|cffc7b88a[" .. tostring(level) .. "]|r " .. colored
+    end
+    return colored
+end
+
+-- Character names:
+-- Forever (Interface 16001): "First Last" without realm suffix (whispers with realm fail).
+-- Retail/other clients: preserve "Name-Realm".
+function ns.Normalize(name)
+    if not name or name == "" then return nil end
+    local realm = GetNormalizedRealmName and GetNormalizedRealmName()
+    if ns.IS_FOREVER then
+        if realm and realm ~= "" then
+            local suffix = "-" .. realm
+            if name:sub(-#suffix) == suffix then
+                name = name:sub(1, -#suffix - 1)
+            end
+        end
+        return name
+    end
+    if not name:find("-", 1, true) and realm and realm ~= "" then
+        name = name .. "-" .. realm
+    end
+    return name
+end
+
+function ns.ParseOwnedId(id)
+    if type(id) ~= "string" then return nil, nil end
+    local author, num = id:match("^(.+)@(%d+)$")
+    if not author or author == "" then return nil, nil end
+    return author, tonumber(num)
+end
+
+function ns.ParseRSVPId(id)
+    if type(id) ~= "string" then return nil, nil end
+    local eventId, player = id:match("^([^|]+)|([^|]+)$")
+    if not eventId or not player or eventId == "" or player == "" then return nil, nil end
+    return eventId, player
+end
+
+function ns.GetEventTitle(ev)
+    if not ev then return "" end
+    if ev.instanceId and ev.instanceId ~= "" then
+        return ns.Instances:GetName(ev.instanceId)
+    end
+    return ev.title or ""
+end
+
+---------------------------------------------------------------------------
+-- SavedVariables & v0.1 -> v0.2 Migration
+---------------------------------------------------------------------------
+local function MigrateSlotV1(key, r)
+    if type(r) ~= "table" then return nil, nil end
+    local author = r.author
+    local cid = r.cid
+    if not author or author == "" then
+        author, cid = ns.ParseOwnedId(r.id or key)
+    end
+    if not author or author == "" then return nil, nil end
+    local rev = tonumber(r.rev) or 1
+    cid = tonumber(cid) or rev
+    local id = r.id or (author .. "@" .. cid)
+    local startTs = tonumber(r.startTs or r.s)
+    local endTs = tonumber(r.endTs or r.e)
+    if not startTs or not endTs or endTs <= startTs then return nil, nil end
+    local cats = tonumber(r.cats or r.mask) or ns.ALL_CATS
+    local roles = tonumber(r.roles) or 0
+    local migrated = {
+        id = id,
+        author = author,
+        class = type(r.class) == "string" and r.class:upper() or "",
+        level = tonumber(r.level) or 0,
+        startTs = startTs,
+        endTs = endTs,
+        roles = roles,
+        cats = cats,
+        instances = ns.Instances:NormalizeList(r.instances),
+        customText = ns.SanitizeText(r.customText, ns.MAX_CUSTOM_TEXT),
+        rev = rev,
+        deleted = (r.deleted or r.del) and true or false,
+        updatedAt = tonumber(r.updatedAt) or rev,
+    }
+    return id, migrated
+end
+
+function ns:InitDB()
+    ScheduleWoWDB = ScheduleWoWDB or {}
+    local db = ScheduleWoWDB
+    db.guilds = db.guilds or {}
+    db.lastRev = tonumber(db.lastRev) or 0
+    db.minimap = db.minimap or { angle = 200, hide = false }
+
+    local ver = tonumber(db.schemaVersion) or 1
+    if ver < ns.SCHEMA_VERSION then
+        db.lastCats = tonumber(db.lastCats or db.lastMask) or ns.ALL_CATS
+        db.lastRoles = tonumber(db.lastRoles) or ns.ROLE_DPS
+        db.lastMask = nil
+
+        for _, g in pairs(db.guilds) do
+            if type(g) == "table" then
+                local newSlots = {}
+                if type(g.slots) == "table" then
+                    for k, r in pairs(g.slots) do
+                        local id, migrated = MigrateSlotV1(k, r)
+                        if id and migrated then
+                            local existing = newSlots[id]
+                            if not existing or migrated.rev > existing.rev then
+                                newSlots[id] = migrated
+                            end
+                        end
+                    end
+                end
+                g.slots = newSlots
+                g.events = type(g.events) == "table" and g.events or {}
+                g.rsvps = type(g.rsvps) == "table" and g.rsvps or {}
+            end
+        end
+        db.schemaVersion = ns.SCHEMA_VERSION
+    else
+        db.lastCats = tonumber(db.lastCats) or ns.ALL_CATS
+        db.lastRoles = tonumber(db.lastRoles) or ns.ROLE_DPS
+        for _, g in pairs(db.guilds) do
+            if type(g) == "table" then
+                g.slots = type(g.slots) == "table" and g.slots or {}
+                g.events = type(g.events) == "table" and g.events or {}
+                g.rsvps = type(g.rsvps) == "table" and g.rsvps or {}
+            end
+        end
+    end
+
+    self.db = db
+end
+
+function ns:GuildKey()
+    -- /sw demo works without a guild: the sample store stands in for one.
+    local fallback = self.demoStore and ns.DEMO_GUILD_KEY or nil
+    if not IsInGuild or not IsInGuild() then return fallback end
+    local guildName = GetGuildInfo and GetGuildInfo("player")
+    if not guildName or guildName == "" then return fallback end
+    local faction = UnitFactionGroup and UnitFactionGroup("player") or "?"
+    return guildName .. "|" .. faction
+end
+
+function ns:GuildStore()
+    if self.demoStore then return self.demoStore end -- /sw demo: in-memory sample guild (Demo.lua)
+    if not self.db then return nil end
+    local key = self:GuildKey()
+    if not key then return nil end
+    local g = self.db.guilds[key]
+    if not g then
+        g = { slots = {}, events = {}, rsvps = {} }
+        self.db.guilds[key] = g
+    else
+        g.slots = g.slots or {}
+        g.events = g.events or {}
+        g.rsvps = g.rsvps or {}
+    end
+    return g
+end
+
+function ns:Slots()
+    local g = self:GuildStore()
+    return g and g.slots or nil
+end
+
+function ns:Events()
+    local g = self:GuildStore()
+    return g and g.events or nil
+end
+
+function ns:RSVPs()
+    local g = self:GuildStore()
+    return g and g.rsvps or nil
+end
+
+-- Monotonically increasing revision based on server time (survives reinstalls).
+function ns:NextRev()
+    local r = GetServerTime()
+    if r <= self.db.lastRev then r = self.db.lastRev + 1 end
+    self.db.lastRev = r
+    return r
+end
+
+---------------------------------------------------------------------------
+-- Record Validation & Conflict-Free Ingestion
+---------------------------------------------------------------------------
+local function CountOwned(list, field, owner, limit)
+    local n = 0
+    for _, rec in pairs(list) do
+        if rec[field] == owner then
+            n = n + 1
+            if n >= limit then return n end
+        end
+    end
+    return n
+end
+
+-- New key from `owner` would exceed its quota (updates of existing keys are always allowed).
+local function OverQuota(list, field, owner, limit)
+    return CountOwned(list, field, owner, limit) >= limit
+end
+function ns:ValidSlot(r)
+    if type(r) ~= "table" then return false end
+    local idAuthor, cid = ns.ParseOwnedId(r.id)
+    if not idAuthor or not cid or r.author ~= idAuthor then return false end
+    if idAuthor:find("|", 1, true) then return false end -- relayed forged names with escape codes
+    if type(r.rev) ~= "number" or r.rev <= 0 then return false end
+    if type(r.startTs) ~= "number" or type(r.endTs) ~= "number" then return false end
+    if r.endTs <= r.startTs or (r.endTs - r.startTs) > ns.MAX_LEN then return false end
+    if type(r.roles) ~= "number" or r.roles < 0 or r.roles > ns.ALL_ROLES then return false end
+    if type(r.cats) ~= "number" or r.cats < 0 or r.cats > ns.ALL_CATS then return false end
+    if not r.deleted and r.cats == 0 then return false end
+    local level = tonumber(r.level) or 0
+    if level < 0 or level > 100 then return false end
+    if r.class ~= nil and type(r.class) ~= "string" then return false end
+    local now = GetServerTime()
+    if r.startTs > now + ns.MAX_AHEAD + 86400 then return false end
+    if r.endTs < now - ns.KEEP_AFTER_END then return false end
+    return true
+end
+
+function ns:ValidEvent(ev)
+    if type(ev) ~= "table" then return false end
+    local idAuthor, eid = ns.ParseOwnedId(ev.id)
+    if not idAuthor or not eid or ev.author ~= idAuthor then return false end
+    if idAuthor:find("|", 1, true) then return false end -- relayed forged names with escape codes
+    if type(ev.rev) ~= "number" or ev.rev <= 0 then return false end
+    if type(ev.startTs) ~= "number" or type(ev.endTs) ~= "number" then return false end
+    if ev.endTs <= ev.startTs or (ev.endTs - ev.startTs) > ns.MAX_EVENT_LEN then return false end
+    local hasInst = type(ev.instanceId) == "string" and ev.instanceId ~= ""
+    if hasInst and not ns.Instances:IsValidId(ev.instanceId) then return false end
+    local hasTitle = type(ev.title) == "string" and ev.title ~= ""
+    if not ev.deleted and not hasInst and not hasTitle then return false end
+    local level = tonumber(ev.level) or 0
+    if level < 0 or level > 100 then return false end
+    local now = GetServerTime()
+    if ev.startTs > now + ns.MAX_AHEAD + 86400 then return false end
+    if ev.endTs < now - ns.KEEP_AFTER_END then return false end
+    return true
+end
+
+function ns:ValidRSVP(rv)
+    if type(rv) ~= "table" then return false end
+    local idEventId, idPlayer = ns.ParseRSVPId(rv.id)
+    if not idEventId or not idPlayer then return false end
+    if rv.eventId ~= idEventId or rv.player ~= idPlayer then return false end
+    local evAuthor, eid = ns.ParseOwnedId(rv.eventId)
+    if not evAuthor or not eid then return false end
+    if not VALID_RSVP_STATUS[rv.status] then return false end
+    if type(rv.roles) ~= "number" or rv.roles < 0 or rv.roles > ns.ALL_ROLES then return false end
+    if not rv.deleted and (rv.status == "yes" or rv.status == "maybe") and rv.roles == 0 then
+        return false
+    end
+    if type(rv.rev) ~= "number" or rv.rev <= 0 then return false end
+    local level = tonumber(rv.level) or 0
+    if level < 0 or level > 100 then return false end
+    local now = GetServerTime()
+    local updatedAt = tonumber(rv.updatedAt) or rv.rev
+    if updatedAt < now - ns.MAX_AHEAD - 86400 then return false end
+    return true
+end
+
+function ns:ApplySlot(r, sender, isRelay)
+    local slots = self:Slots()
+    if not slots or type(r) ~= "table" then return false end
+    if not isRelay and sender and sender ~= r.author then return false end
+    if not self:ValidSlot(r) then return false end
+    if isRelay and r.rev > GetServerTime() + ns.MAX_RELAY_REV_SKEW then return false end
+
+    local cur = slots[r.id]
+    if cur then
+        if cur.author ~= r.author then return false end
+        if cur.rev >= r.rev then return false end
+    elseif OverQuota(slots, "author", r.author, ns.MAX_SLOTS_PER_AUTHOR) then
+        return false
+    end
+
+    r.class = type(r.class) == "string" and r.class:upper() or ""
+    r.level = tonumber(r.level) or 0
+    r.instances = ns.Instances:FilterByCats(r.instances, r.cats)
+    r.customText = ns.SanitizeText(r.customText, ns.MAX_CUSTOM_TEXT)
+    r.deleted = r.deleted and true or false
+    r.updatedAt = tonumber(r.updatedAt) or r.rev
+    -- A record in my own name that came through a third party is kept (reinstall recovery,
+    -- edits from another PC) but never re-sent by me: peers would take it as authentic.
+    r.viaRelay = (isRelay and r.author == self.me) or nil
+
+    slots[r.id] = r
+    if r.author == self.me and r.rev > self.db.lastRev then
+        self.db.lastRev = r.rev
+    end
+    return true
+end
+
+function ns:ApplyEvent(ev, sender, isRelay)
+    local events = self:Events()
+    if not events or type(ev) ~= "table" then return false end
+    if not isRelay and sender and sender ~= ev.author then return false end
+    if not self:ValidEvent(ev) then return false end
+    if isRelay and ev.rev > GetServerTime() + ns.MAX_RELAY_REV_SKEW then return false end
+
+    local cur = events[ev.id]
+    if cur then
+        if cur.author ~= ev.author then return false end
+        if cur.rev >= ev.rev then return false end
+    elseif OverQuota(events, "author", ev.author, ns.MAX_EVENTS_PER_AUTHOR) then
+        return false
+    end
+
+    ev.class = type(ev.class) == "string" and ev.class:upper() or ""
+    ev.level = tonumber(ev.level) or 0
+    ev.instanceId = type(ev.instanceId) == "string" and ev.instanceId or ""
+    ev.title = ns.SanitizeText(ev.title, ns.MAX_TITLE_LEN)
+    ev.note = ns.SanitizeText(ev.note, ns.MAX_NOTE_LEN)
+    ev.deleted = ev.deleted and true or false
+    ev.updatedAt = tonumber(ev.updatedAt) or ev.rev
+    ev.viaRelay = (isRelay and ev.author == self.me) or nil
+
+    events[ev.id] = ev
+    if ev.author == self.me and ev.rev > self.db.lastRev then
+        self.db.lastRev = ev.rev
+    end
+    return true
+end
+
+function ns:ApplyRSVP(rv, sender, isRelay)
+    local rsvps = self:RSVPs()
+    if not rsvps or type(rv) ~= "table" then return false end
+    if not isRelay and sender and sender ~= rv.player then return false end
+    if not self:ValidRSVP(rv) then return false end
+    if isRelay and rv.rev > GetServerTime() + ns.MAX_RELAY_REV_SKEW then return false end
+
+    local cur = rsvps[rv.id]
+    if cur then
+        if cur.player ~= rv.player then return false end
+        if cur.rev >= rv.rev then return false end
+    elseif OverQuota(rsvps, "player", rv.player, ns.MAX_RSVPS_PER_PLAYER) then
+        return false
+    end
+
+    rv.class = type(rv.class) == "string" and rv.class:upper() or ""
+    rv.level = tonumber(rv.level) or 0
+    rv.deleted = rv.deleted and true or false
+    rv.updatedAt = tonumber(rv.updatedAt) or rv.rev
+    rv.viaRelay = (isRelay and rv.player == self.me) or nil
+
+    rsvps[rv.id] = rv
+    if rv.player == self.me and rv.rev > self.db.lastRev then
+        self.db.lastRev = rv.rev
+    end
+    return true
+end
+
+---------------------------------------------------------------------------
+-- Automatic Pruning (past slots, past events, and expired/orphan RSVPs)
+---------------------------------------------------------------------------
+function ns:Prune()
+    local counts = { slots = 0, events = 0, rsvps = 0 }
+    if not self.db then return counts end
+    local limit = GetServerTime() - ns.KEEP_AFTER_END
+
+    for _, g in pairs(self.db.guilds) do
+        if type(g) == "table" then
+            if g.slots then
+                for k, r in pairs(g.slots) do
+                    if not r.endTs or r.endTs < limit then
+                        g.slots[k] = nil
+                        counts.slots = counts.slots + 1
+                    end
+                end
+            end
+            if g.events then
+                for k, ev in pairs(g.events) do
+                    if not ev.endTs or ev.endTs < limit then
+                        g.events[k] = nil
+                        counts.events = counts.events + 1
+                    end
+                end
+            end
+            if g.rsvps then
+                for k, rv in pairs(g.rsvps) do
+                    local ev = g.events and g.events[rv.eventId]
+                    if not ev or (ev.deleted and (rv.updatedAt or rv.rev or 0) < limit) then
+                        g.rsvps[k] = nil
+                        counts.rsvps = counts.rsvps + 1
+                    end
+                end
+            end
+        end
+    end
+    return counts
+end
+
+---------------------------------------------------------------------------
+-- Personal Availability Slots (with strict conditional merge)
+---------------------------------------------------------------------------
+function ns.SlotsHaveSameCriteria(a, b)
+    if (a.roles or 0) ~= (b.roles or 0) then return false end
+    if (a.cats or 0) ~= (b.cats or 0) then return false end
+    if (a.customText or "") ~= (b.customText or "") then return false end
+    return ns.Instances:ListEquals(a.instances, b.instances)
+end
+
+-- Pure helper: my live slots (other than `skip`) with identical criteria that chain-overlap
+-- [startTs, endTs]. Returns the list and the resulting merged interval; mutates nothing.
+function ns:CollectMergeable(slots, skip, criteria, startTs, endTs)
+    local list, used = {}, {}
+    repeat
+        local grew = false
+        for _, r in pairs(slots) do
+            if r ~= skip and not used[r] and r.author == self.me and not r.deleted
+                and r.startTs <= endTs and r.endTs >= startTs
+                and ns.SlotsHaveSameCriteria(r, criteria)
+            then
+                used[r] = true
+                list[#list + 1] = r
+                startTs = math.min(startTs, r.startTs)
+                endTs = math.max(endTs, r.endTs)
+                grew = true
+            end
+        end
+    until not grew
+    return list, startTs, endTs
+end
+
+function ns:AddMySlot(startTs, endTs, opts)
+    local slots = self:Slots()
+    if not slots then
+        ns.Print(L.NOT_IN_GUILD)
+        return nil
+    end
+    opts = opts or {}
+    local roles = tonumber(opts.roles) or 0
+    local cats = tonumber(opts.cats) or 0
+    if roles < 1 or roles > ns.ALL_ROLES then
+        ns.Print(L.NO_ROLE)
+        return nil
+    end
+    if cats < 1 or cats > ns.ALL_CATS then
+        ns.Print(L.NO_CATEGORY)
+        return nil
+    end
+    if not startTs or not endTs or endTs <= startTs then return nil end
+    if endTs - startTs > ns.MAX_LEN then
+        ns.Print(L.SLOT_TOO_LONG)
+        return nil
+    end
+
+    local instances = ns.Instances:FilterByCats(opts.instances, cats)
+    local customText = ns.SanitizeText(opts.customText, ns.MAX_CUSTOM_TEXT)
+    local criteria = { roles = roles, cats = cats, instances = instances, customText = customText }
+    local now = GetServerTime()
+    local changed = {}
+
+    -- Conditional merge: only merge overlapping/touching personal slots whose roles, categories,
+    -- selected instances, and custom text are strictly identical. The full merged interval is
+    -- computed BEFORE anything is mutated; if it would exceed MAX_LEN the slots stay separate.
+    local toMerge, mergedStart, mergedEnd = self:CollectMergeable(slots, nil, criteria, startTs, endTs)
+    if mergedEnd - mergedStart > ns.MAX_LEN then
+        toMerge, mergedStart, mergedEnd = {}, startTs, endTs
+    end
+    startTs, endTs = mergedStart, mergedEnd
+    for _, r in ipairs(toMerge) do
+        r.deleted = true
+        r.viaRelay = nil
+        r.rev = self:NextRev()
+        r.updatedAt = now
+        changed[#changed + 1] = r
+    end
+
+    local classToken, level = ns.GetPlayerMeta()
+    local rev = self:NextRev()
+    local id = self.me .. "@" .. rev
+    local rec = {
+        id = id,
+        author = self.me,
+        class = classToken,
+        level = level,
+        startTs = startTs,
+        endTs = endTs,
+        roles = roles,
+        cats = cats,
+        instances = instances,
+        customText = customText,
+        rev = rev,
+        deleted = false,
+        updatedAt = now,
+    }
+    slots[id] = rec
+    changed[#changed + 1] = rec
+
+    self.db.lastRoles = roles
+    self.db.lastCats = cats
+    if self.Comm then self.Comm:BroadcastSlots(changed) end
+    self:Refresh()
+    return rec
+end
+
+function ns:UpdateMySlot(recOrId, opts)
+    local slots = self:Slots()
+    if not slots then return nil end
+    -- Always operate on the CURRENT record (sync may have replaced the table a caller still holds)
+    local rec = slots[type(recOrId) == "table" and recOrId.id or recOrId]
+    if not rec or rec.deleted or rec.author ~= self.me then return nil end
+
+    opts = opts or {}
+    local roles = tonumber(opts.roles) or 0
+    local cats = tonumber(opts.cats) or 0
+    if roles < 1 or roles > ns.ALL_ROLES then
+        ns.Print(L.NO_ROLE)
+        return nil
+    end
+    if cats < 1 or cats > ns.ALL_CATS then
+        ns.Print(L.NO_CATEGORY)
+        return nil
+    end
+
+    local instances = ns.Instances:FilterByCats(opts.instances, cats)
+    local customText = ns.SanitizeText(opts.customText, ns.MAX_CUSTOM_TEXT)
+    local classToken, level = ns.GetPlayerMeta()
+    local now = GetServerTime()
+
+    -- Optional time change (editor steppers, drag move / resize). Validated before any mutation.
+    local startTs = tonumber(opts.startTs) or rec.startTs
+    local endTs = tonumber(opts.endTs) or rec.endTs
+    if endTs <= startTs then
+        ns.Print(L.EVENT_BAD_TIME)
+        return nil
+    end
+    if endTs <= now then
+        ns.Print(L.PAST)
+        return nil
+    end
+    if startTs > now + ns.MAX_AHEAD then
+        ns.Print(L.TOO_FAR)
+        return nil
+    end
+    if endTs - startTs > ns.MAX_LEN then
+        ns.Print(L.SLOT_TOO_LONG)
+        return nil
+    end
+
+    -- If the updated criteria now match overlapping/touching personal slots, merge them cleanly.
+    -- The merged interval is computed first; past MAX_LEN the slots stay separate (no truncation).
+    local criteria = { roles = roles, cats = cats, instances = instances, customText = customText }
+    local toMerge, mergedStart, mergedEnd = self:CollectMergeable(slots, rec, criteria, startTs, endTs)
+    if mergedEnd - mergedStart > ns.MAX_LEN then
+        toMerge, mergedStart, mergedEnd = {}, startTs, endTs
+    end
+
+    rec.startTs = mergedStart
+    rec.endTs = mergedEnd
+    rec.roles = roles
+    rec.cats = cats
+    rec.instances = instances
+    rec.customText = customText
+    rec.class = classToken
+    rec.level = level
+
+    local changed = {}
+    for _, other in ipairs(toMerge) do
+        other.deleted = true
+        other.viaRelay = nil
+        other.rev = self:NextRev()
+        other.updatedAt = now
+        changed[#changed + 1] = other
+    end
+
+    rec.rev = self:NextRev()
+    rec.updatedAt = now
+    rec.viaRelay = nil
+    changed[#changed + 1] = rec
+
+    self.db.lastRoles = roles
+    self.db.lastCats = cats
+    if self.Comm then self.Comm:BroadcastSlots(changed) end
+    self:Refresh()
+    return rec
+end
+
+function ns:DeleteMySlot(recOrId)
+    local slots = self:Slots()
+    if not slots then return false end
+    local rec = slots[type(recOrId) == "table" and recOrId.id or recOrId]
+    if not rec or rec.deleted or rec.author ~= self.me then return false end
+
+    rec.deleted = true
+    rec.viaRelay = nil
+    rec.rev = self:NextRev()
+    rec.updatedAt = GetServerTime()
+    if self.Comm then self.Comm:BroadcastSlots({ rec }) end
+    self:Refresh()
+    return true
+end
+
+---------------------------------------------------------------------------
+-- Guild Events (any member can create; only author can edit or delete)
+---------------------------------------------------------------------------
+function ns:AddEvent(opts)
+    local events = self:Events()
+    if not events then
+        ns.Print(L.NOT_IN_GUILD)
+        return nil
+    end
+    opts = opts or {}
+    local instanceId = type(opts.instanceId) == "string" and opts.instanceId or ""
+    if instanceId ~= "" and not ns.Instances:IsValidId(instanceId) then
+        instanceId = ""
+    end
+    local title = ns.SanitizeText(opts.title, ns.MAX_TITLE_LEN)
+    if instanceId == "" and title == "" then
+        ns.Print(L.EVENT_NO_TITLE)
+        return nil
+    end
+    local startTs = tonumber(opts.startTs)
+    local endTs = tonumber(opts.endTs)
+    local now = GetServerTime()
+    if not startTs or not endTs or endTs <= startTs then
+        ns.Print(L.EVENT_BAD_TIME)
+        return nil
+    end
+    if endTs <= now then
+        ns.Print(L.PAST)
+        return nil
+    end
+    if startTs > now + ns.MAX_AHEAD then
+        ns.Print(L.TOO_FAR)
+        return nil
+    end
+    if endTs - startTs > ns.MAX_EVENT_LEN then
+        endTs = startTs + ns.MAX_EVENT_LEN
+    end
+
+    local classToken, level = ns.GetPlayerMeta()
+    local rev = self:NextRev()
+    local id = self.me .. "@" .. rev
+    local ev = {
+        id = id,
+        author = self.me,
+        class = classToken,
+        level = level,
+        instanceId = instanceId,
+        title = instanceId == "" and title or "",
+        startTs = startTs,
+        endTs = endTs,
+        note = ns.SanitizeText(opts.note, ns.MAX_NOTE_LEN),
+        rev = rev,
+        deleted = false,
+        updatedAt = now,
+    }
+    events[id] = ev
+    if self.Comm then self.Comm:BroadcastEvents({ ev }) end
+    self:Refresh()
+    return ev
+end
+
+function ns:UpdateEvent(evOrId, opts)
+    local events = self:Events()
+    if not events then return nil, "no_guild" end
+    local ev = type(evOrId) == "table" and evOrId or events[evOrId]
+    if not ev or ev.deleted then return nil, "not_found" end
+    if ev.author ~= self.me then
+        ns.Print(L.EVENT_NOT_AUTHOR)
+        return nil, "not_author"
+    end
+
+    opts = opts or {}
+    local instanceId = opts.instanceId ~= nil and tostring(opts.instanceId) or ev.instanceId
+    if instanceId ~= "" and not ns.Instances:IsValidId(instanceId) then
+        instanceId = ""
+    end
+    local title = opts.title ~= nil and ns.SanitizeText(opts.title, ns.MAX_TITLE_LEN) or ev.title
+    if instanceId == "" and title == "" then
+        ns.Print(L.EVENT_NO_TITLE)
+        return nil, "no_title"
+    end
+
+    local startTs = tonumber(opts.startTs) or ev.startTs
+    local endTs = tonumber(opts.endTs) or ev.endTs
+    local now = GetServerTime()
+    if endTs <= startTs then
+        ns.Print(L.EVENT_BAD_TIME)
+        return nil, "bad_time"
+    end
+    -- Same rule as AddEvent: peers reject already-ended events, which would desync the edit.
+    if endTs <= now then
+        ns.Print(L.PAST)
+        return nil, "past"
+    end
+    if startTs > now + ns.MAX_AHEAD then
+        ns.Print(L.TOO_FAR)
+        return nil, "too_far"
+    end
+    if endTs - startTs > ns.MAX_EVENT_LEN then
+        endTs = startTs + ns.MAX_EVENT_LEN
+    end
+
+    local classToken, level = ns.GetPlayerMeta()
+    ev.instanceId = instanceId
+    ev.title = instanceId == "" and title or ""
+    ev.startTs = startTs
+    ev.endTs = endTs
+    if opts.note ~= nil then
+        ev.note = ns.SanitizeText(opts.note, ns.MAX_NOTE_LEN)
+    end
+    ev.class = classToken
+    ev.level = level
+    ev.rev = self:NextRev()
+    ev.updatedAt = now
+    ev.viaRelay = nil
+
+    if self.Comm then self.Comm:BroadcastEvents({ ev }) end
+    self:Refresh()
+    return ev
+end
+
+function ns:DeleteEvent(evOrId)
+    local events = self:Events()
+    if not events then return false, "no_guild" end
+    local ev = type(evOrId) == "table" and evOrId or events[evOrId]
+    if not ev or ev.deleted then return false, "not_found" end
+    if ev.author ~= self.me then
+        ns.Print(L.EVENT_NOT_AUTHOR)
+        return false, "not_author"
+    end
+
+    ev.deleted = true
+    ev.viaRelay = nil
+    ev.rev = self:NextRev()
+    ev.updatedAt = GetServerTime()
+    if self.Comm then self.Comm:BroadcastEvents({ ev }) end
+    self:Refresh()
+    return true
+end
+
+---------------------------------------------------------------------------
+-- Event Check-ins (RSVPs) — deterministic key eventId .. "|" .. player
+---------------------------------------------------------------------------
+function ns:SetMyRSVP(eventId, status, roles)
+    local events = self:Events()
+    local rsvps = self:RSVPs()
+    if not events or not rsvps then
+        ns.Print(L.NOT_IN_GUILD)
+        return nil
+    end
+    local ev = events[eventId]
+    if not ev or ev.deleted then return nil end
+    if not VALID_RSVP_STATUS[status] then return nil end
+
+    roles = tonumber(roles) or 0
+    if (status == "yes" or status == "maybe") and (roles < 1 or roles > ns.ALL_ROLES) then
+        ns.Print(L.NO_ROLE)
+        return nil
+    end
+    if roles < 0 or roles > ns.ALL_ROLES then roles = 0 end
+
+    local classToken, level = ns.GetPlayerMeta()
+    local now = GetServerTime()
+    local rev = self:NextRev()
+    local id = eventId .. "|" .. self.me
+    local rv = {
+        id = id,
+        eventId = eventId,
+        player = self.me,
+        class = classToken,
+        level = level,
+        status = status,
+        roles = roles,
+        rev = rev,
+        deleted = false,
+        updatedAt = now,
+    }
+    rsvps[id] = rv
+    if roles > 0 then
+        self.db.lastRoles = roles
+    end
+    if self.Comm then self.Comm:BroadcastRSVPs({ rv }) end
+    self:Refresh()
+    return rv
+end
+
+-- Computes deduplicated roster summary & role grouping for an event.
+-- Each Present ("yes") player is counted once globally and placed in their primary
+-- role group (Tank > Heal > DPS) while exposing flex counts for secondary roles.
+function ns:GetEventRoster(eventId)
+    local roster = {
+        yes = {},
+        maybe = {},
+        no = {},
+        byRole = { [ns.ROLE_TANK] = {}, [ns.ROLE_HEAL] = {}, [ns.ROLE_DPS] = {} },
+        roleCounts = { [ns.ROLE_TANK] = 0, [ns.ROLE_HEAL] = 0, [ns.ROLE_DPS] = 0 },
+        flexCounts = { [ns.ROLE_TANK] = 0, [ns.ROLE_HEAL] = 0, [ns.ROLE_DPS] = 0 },
+        capabilityCounts = { [ns.ROLE_TANK] = 0, [ns.ROLE_HEAL] = 0, [ns.ROLE_DPS] = 0 },
+        myRsvp = nil,
+    }
+    local rsvps = self:RSVPs()
+    if not rsvps or not eventId then return roster end
+
+    for _, rv in pairs(rsvps) do
+        if rv.eventId == eventId and not rv.deleted then
+            if rv.player == self.me then roster.myRsvp = rv end
+            if rv.status == "yes" then
+                roster.yes[#roster.yes + 1] = rv
+            elseif rv.status == "maybe" then
+                roster.maybe[#roster.maybe + 1] = rv
+            elseif rv.status == "no" then
+                roster.no[#roster.no + 1] = rv
+            end
+        end
+    end
+
+    local function SortByName(a, b) return a.player < b.player end
+    table.sort(roster.yes, SortByName)
+    table.sort(roster.maybe, SortByName)
+    table.sort(roster.no, SortByName)
+
+    for _, rv in ipairs(roster.yes) do
+        local primary = ns.PrimaryRoleBit(rv.roles)
+        if primary == 0 then primary = ns.ROLE_DPS end
+        roster.byRole[primary][#roster.byRole[primary] + 1] = rv
+        roster.roleCounts[primary] = roster.roleCounts[primary] + 1
+
+        for _, role in ipairs(ns.ROLES) do
+            if ns.HasBit(rv.roles, role.bit) then
+                roster.capabilityCounts[role.bit] = roster.capabilityCounts[role.bit] + 1
+                if role.bit ~= primary then
+                    roster.flexCounts[role.bit] = roster.flexCounts[role.bit] + 1
+                end
+            end
+        end
+    end
+
+    return roster
+end
+
+---------------------------------------------------------------------------
+-- Group Invitation & Automatic ConvertToRaid Controller
+---------------------------------------------------------------------------
+local GroupInvite = {
+    pending = {},
+    needRaid = false,
+    waitingForRaid = false,
+    convertSent = false,
+    convertDeadline = 0,
+    waitDeadline = 0,
+    ticker = nil,
+    invitedCount = 0,
+}
+ns.GroupInvite = GroupInvite
+
+local CONVERT_TIMEOUT = 10 -- Seconds to wait for ConvertToRaid to take effect before giving up
+
+local function DoInviteUnit(name)
+    if C_PartyInfo and C_PartyInfo.InviteUnit then
+        C_PartyInfo.InviteUnit(name)
+    elseif InviteUnit then
+        InviteUnit(name)
+    end
+end
+
+local function DoConvertToRaid()
+    if C_PartyInfo and C_PartyInfo.ConvertToRaid then
+        C_PartyInfo.ConvertToRaid()
+    elseif ConvertToRaid then
+        ConvertToRaid()
+    end
+end
+
+function ns.InvitePlayer(name)
+    if not name or name == "" or name == ns.me then return end
+    if ns.demoStore then ns.Print(L.DEMO_BLOCKED) return end
+    DoInviteUnit(name)
+end
+
+function ns.WhisperPlayer(name)
+    if not name or name == "" then return end
+    if ns.demoStore then ns.Print(L.DEMO_BLOCKED) return end
+    -- SendTell avoids breaking on WoW Forever character names containing spaces.
+    if ChatFrameUtil and ChatFrameUtil.SendTell then
+        ChatFrameUtil.SendTell(name)
+    elseif ChatFrame_SendTell then
+        ChatFrame_SendTell(name)
+    elseif ChatFrame_OpenChat then
+        ChatFrame_OpenChat("/w " .. name .. " ")
+    end
+end
+
+local function GetCurrentGroupMembersSet()
+    local set = {}
+    if ns.me then set[ns.me] = true end
+    local num = GetNumGroupMembers and GetNumGroupMembers() or 0
+    if num <= 0 then return set, 1 end
+    local inRaid = IsInRaid and IsInRaid()
+    if inRaid then
+        for i = 1, num do
+            local name = UnitName and UnitName("raid" .. i)
+            local norm = ns.Normalize(name)
+            if norm then set[norm] = true end
+        end
+    else
+        for i = 1, 4 do
+            local name = UnitName and UnitName("party" .. i)
+            local norm = ns.Normalize(name)
+            if norm then set[norm] = true end
+        end
+    end
+    return set, num
+end
+
+function GroupInvite:Stop()
+    wipe(self.pending)
+    self.needRaid = false
+    self.waitingForRaid = false
+    self.convertSent = false
+    self.convertDeadline = 0
+    self.waitDeadline = 0
+    self.invitedCount = 0
+    if self.ticker then
+        self.ticker:Cancel()
+        self.ticker = nil
+    end
+end
+
+function GroupInvite:TryConvertToRaid()
+    if not self.needRaid then return false end
+    if IsInRaid and IsInRaid() then
+        self.needRaid = false
+        self.waitingForRaid = false
+        self.convertSent = false
+        return true
+    end
+    local inGroup = IsInGroup and IsInGroup()
+    local num = GetNumGroupMembers and GetNumGroupMembers() or 0
+    local isLeader = UnitIsGroupLeader and UnitIsGroupLeader("player")
+    if inGroup and num >= 2 and isLeader then
+        if not self.convertSent then
+            self.convertSent = true
+            self.convertDeadline = GetTime() + CONVERT_TIMEOUT
+            ns.Print(L.INVITE_CONVERTING)
+            DoConvertToRaid()
+        end
+        return true
+    end
+    return false
+end
+
+function GroupInvite:Step()
+    if #self.pending == 0 then
+        self:Stop()
+        ns.Print(L.INVITE_DONE)
+        return
+    end
+    if InCombatLockdown and InCombatLockdown() then return end
+
+    if self.needRaid then
+        if IsInRaid and IsInRaid() then
+            self.needRaid = false
+            self.waitingForRaid = false
+        else
+            local num = GetNumGroupMembers and GetNumGroupMembers() or 0
+            if num >= 2 and UnitIsGroupLeader and UnitIsGroupLeader("player") then
+                -- Conversion sent but never landed (rejected, lag, lost lead): stop instead of spinning forever.
+                if self.convertSent and GetTime() > self.convertDeadline then
+                    ns.Print(L.INVITE_CONVERT_FAILED)
+                    self:Stop()
+                    return
+                end
+                self:TryConvertToRaid()
+                return
+            end
+            -- Can invite up to 4 players before party reaches 5-player cap; wait for first join to convert.
+            local slotsLeftBeforeCap = 5 - math.max(1, num) - self.invitedCount
+            if slotsLeftBeforeCap <= 0 then
+                if not self.waitingForRaid then
+                    self.waitingForRaid = true
+                    self.waitDeadline = GetTime() + 60
+                    ns.Print(L.INVITE_WAIT_RAID)
+                elseif GetTime() > self.waitDeadline then
+                    ns.Print(L.INVITE_TIMEOUT)
+                    self:Stop()
+                end
+                return
+            end
+        end
+    end
+
+    local inGroupSet = GetCurrentGroupMembersSet()
+    local nextName
+    while #self.pending > 0 do
+        local candidate = table.remove(self.pending, 1)
+        if not inGroupSet[candidate] then
+            nextName = candidate
+            break
+        end
+    end
+    if not nextName then
+        self:Stop()
+        ns.Print(L.INVITE_DONE)
+        return
+    end
+
+    DoInviteUnit(nextName)
+    self.invitedCount = self.invitedCount + 1
+end
+
+function GroupInvite:OnRosterUpdate()
+    if not self.needRaid or #self.pending == 0 then return end
+    self:TryConvertToRaid()
+end
+
+function GroupInvite:InviteEventPresent(eventId)
+    if ns.demoStore then
+        ns.Print(L.DEMO_BLOCKED)
+        return 0
+    end
+    local roster = ns:GetEventRoster(eventId)
+    local inGroupSet, currentSize = GetCurrentGroupMembersSet()
+    local toInvite = {}
+    for _, rv in ipairs(roster.yes) do
+        if rv.player ~= ns.me and not inGroupSet[rv.player] then
+            toInvite[#toInvite + 1] = rv.player
+        end
+    end
+    if #toInvite == 0 then
+        ns.Print(L.INVITE_NONE)
+        return 0
+    end
+
+    self:Stop()
+    local totalToInvite = #toInvite
+    self.pending = toInvite
+    local total = currentSize + totalToInvite
+    self.needRaid = (total > 5) and not (IsInRaid and IsInRaid())
+    ns.Print(string.format(L.INVITE_STARTED, totalToInvite))
+
+    if self.needRaid then
+        self:TryConvertToRaid()
+    end
+
+    -- Fire first invite immediately, then throttle remaining invites safely.
+    self:Step()
+    if #self.pending > 0 and C_Timer and C_Timer.NewTicker then
+        self.ticker = C_Timer.NewTicker(0.35, function()
+            GroupInvite:Step()
+        end)
+    end
+    return totalToInvite
+end
+
+---------------------------------------------------------------------------
+-- Relay Trust (whose third-party relays we accept; direct records are always accepted)
+--   mode "guild": any guild member (default) | "rank": rank index <= maxRank | "none": no relays
+-- Stored per guild (rank indexes are guild specific) in ScheduleWoWDB.relayTrust[GuildKey()].
+---------------------------------------------------------------------------
+ns.RELAY_MODES = { guild = true, rank = true, none = true }
+ns.MAX_GUILD_RANK = 9 -- WoW guilds have at most 10 ranks (indexes 0..9)
+
+function ns:GetRelayTrust()
+    local key = self:GuildKey()
+    local t = key and self.db and self.db.relayTrust and self.db.relayTrust[key]
+    if type(t) ~= "table" or not ns.RELAY_MODES[t.mode] then return "guild", nil end
+    if t.mode == "rank" then return "rank", t.maxRank end
+    return t.mode, nil
+end
+
+-- Returns true, or nil + error code ("no_guild" | "bad_mode" | "bad_rank").
+function ns:SetRelayTrust(mode, maxRank)
+    local key = self:GuildKey()
+    if not key or key == ns.DEMO_GUILD_KEY or not self.db then return nil, "no_guild" end
+    if not ns.RELAY_MODES[mode] then return nil, "bad_mode" end
+    if mode == "rank" then
+        maxRank = tonumber(maxRank)
+        if not maxRank or maxRank ~= math.floor(maxRank) or maxRank < 0 or maxRank > ns.MAX_GUILD_RANK then
+            return nil, "bad_rank"
+        end
+    else
+        maxRank = nil
+    end
+    self.db.relayTrust = self.db.relayTrust or {}
+    self.db.relayTrust[key] = { mode = mode, maxRank = maxRank }
+    return true
+end
+
+-- Ordered guild ranks for a picker: { { index = 0, name = "Guild Master" }, ... }
+function ns:GetGuildRanks()
+    local ranks = {}
+    if GuildControlGetNumRanks and GuildControlGetRankName then
+        local n = tonumber(GuildControlGetNumRanks()) or 0
+        for i = 1, math.min(n, ns.MAX_GUILD_RANK + 1) do
+            ranks[#ranks + 1] = { index = i - 1, name = GuildControlGetRankName(i) or tostring(i) }
+        end
+    end
+    if #ranks == 0 then
+        for idx = 0, ns.MAX_GUILD_RANK do
+            if self.rosterRankName[idx] then
+                ranks[#ranks + 1] = { index = idx, name = self.rosterRankName[idx] }
+            end
+        end
+    end
+    return ranks
+end
+
+function ns:RankName(index)
+    for _, r in ipairs(self:GetGuildRanks()) do
+        if r.index == index then return r.name end
+    end
+    return "#" .. tostring((tonumber(index) or 0) + 1)
+end
+
+-- Human-readable current setting (chat + UI tooltip).
+function ns:DescribeRelayTrust()
+    local mode, maxRank = self:GetRelayTrust()
+    if mode == "none" then return L.RELAY_MODE_NONE end
+    if mode == "rank" then return string.format(L.RELAY_MODE_RANK, self:RankName(maxRank)) end
+    return L.RELAY_MODE_GUILD
+end
+
+-- Fails closed: in "rank" mode an unknown rank (roster not loaded) is not trusted.
+function ns:IsRelayTrusted(sender)
+    local mode, maxRank = self:GetRelayTrust()
+    if mode == "none" then return false end
+    if mode == "rank" then
+        local idx = self.rosterRank[sender]
+        return idx ~= nil and idx <= maxRank
+    end
+    return true
+end
+
+---------------------------------------------------------------------------
+-- Guild Roster Tracking (accept whispers only from guild members)
+---------------------------------------------------------------------------
+ns.roster = {}
+ns.rosterRank = {}     -- normalized name -> guild rank index (0 = Guild Master)
+ns.rosterRankName = {} -- rank index -> rank name (fallback when GuildControl API is missing)
+
+function ns:UpdateRoster()
+    wipe(self.roster)
+    wipe(self.rosterRank)
+    wipe(self.rosterRankName)
+    local n = GetNumGuildMembers and GetNumGuildMembers() or 0
+    for i = 1, n do
+        local name, rankName, rankIndex = GetGuildRosterInfo(i)
+        local norm = ns.Normalize(name)
+        if norm then
+            self.roster[norm] = true
+            rankIndex = tonumber(rankIndex)
+            if rankIndex then
+                self.rosterRank[norm] = rankIndex
+                if type(rankName) == "string" and rankName ~= "" then
+                    self.rosterRankName[rankIndex] = rankName
+                end
+            end
+        end
+    end
+end
+
+-- Fails closed: until the guild roster is loaded (or after leaving the guild) nobody is a
+-- member, so whispers from outside the guild can neither read nor inject guild data.
+function ns:IsGuildMember(name)
+    if next(self.roster) == nil then return false end
+    return self.roster[name] == true
+end
+
+-- Coalesced: bursts of sync frames trigger a single redraw on the next tick.
+function ns:Refresh()
+    if not ns.UI then return end
+    if ns.UI.RequestRefresh then
+        ns.UI:RequestRefresh()
+    elseif ns.UI.Refresh then
+        ns.UI:Refresh()
+    end
+end
+
+---------------------------------------------------------------------------
+-- Game Event Wiring & Slash Commands
+---------------------------------------------------------------------------
+if CreateFrame then
+    local evFrame = CreateFrame("Frame")
+    evFrame:RegisterEvent("ADDON_LOADED")
+    evFrame:RegisterEvent("PLAYER_LOGIN")
+    evFrame:RegisterEvent("PLAYER_GUILD_UPDATE")
+    evFrame:RegisterEvent("GUILD_ROSTER_UPDATE")
+    evFrame:RegisterEvent("GROUP_ROSTER_UPDATE")
+    evFrame:RegisterEvent("CHAT_MSG_ADDON")
+
+    evFrame:SetScript("OnEvent", function(_, event, ...)
+        if event == "ADDON_LOADED" then
+            local name = ...
+            if name == ADDON then ns:InitDB() end
+            if ns.Integration and ns.db then ns.Integration:TryAttach() end
+
+        elseif event == "PLAYER_LOGIN" then
+            ns.me = ns.Normalize(UnitName("player"))
+            if C_ChatInfo and C_ChatInfo.RegisterAddonMessagePrefix then
+                C_ChatInfo.RegisterAddonMessagePrefix(ns.PREFIX)
+            end
+            ns:Prune()
+            if C_GuildInfo and C_GuildInfo.GuildRoster then
+                C_GuildInfo.GuildRoster()
+            elseif GuildRoster then
+                GuildRoster()
+            end
+            if C_Timer and C_Timer.After then
+                C_Timer.After(6, function()
+                    if ns.Comm then ns.Comm:Hello() end
+                end)
+            end
+            if C_Timer and C_Timer.NewTicker then
+                C_Timer.NewTicker(15 * 60, function()
+                    ns:Prune()
+                    if ns.Comm then ns.Comm:Hello() end
+                    ns:Refresh()
+                end)
+            end
+            if ns.Integration then ns.Integration:Init() end
+            ns.Print(string.format(L.LOADED, ns.VERSION))
+
+        elseif event == "PLAYER_GUILD_UPDATE" then
+            local unit = ...
+            if unit == nil or unit == "player" then
+                if C_Timer and C_Timer.After then
+                    C_Timer.After(2, function()
+                        if ns.Comm then ns.Comm:Hello() end
+                        ns:Refresh()
+                    end)
+                end
+            end
+
+        elseif event == "GUILD_ROSTER_UPDATE" then
+            ns:UpdateRoster()
+
+        elseif event == "GROUP_ROSTER_UPDATE" then
+            ns.GroupInvite:OnRosterUpdate()
+
+        elseif event == "CHAT_MSG_ADDON" then
+            if ns.Comm then ns.Comm:OnMessage(...) end
+        end
+    end)
+end
+
+-- /sw relay [guild | rank <N> | none]; N is 1-based as listed (1 = Guild Master).
+function ns:RelaySlash(args)
+    if not self:GuildKey() then ns.Print(L.NOT_IN_GUILD) return end
+    local function ListRanks()
+        for _, r in ipairs(self:GetGuildRanks()) do
+            ns.Print(string.format(L.RELAY_RANK_LINE, r.index + 1, r.name))
+        end
+    end
+    local mode, num = args:match("^(%a+)%s*(%d*)$")
+    if args == "" then
+        ns.Print(string.format(L.RELAY_CURRENT, self:DescribeRelayTrust()))
+        ns.Print(L.RELAY_USAGE)
+        ListRanks()
+        return
+    end
+    local ok, err
+    if mode == "rank" and num ~= "" then
+        ok, err = self:SetRelayTrust("rank", tonumber(num) - 1)
+    elseif (mode == "guild" or mode == "none") and num == "" then
+        ok, err = self:SetRelayTrust(mode)
+    else
+        err = "bad_mode"
+    end
+    if ok then
+        ns.Print(string.format(L.RELAY_CURRENT, self:DescribeRelayTrust()))
+    elseif err == "bad_rank" then
+        ns.Print(L.RELAY_INVALID_RANK)
+        ListRanks()
+    else
+        ns.Print(L.RELAY_USAGE)
+    end
+end
+
+SLASH_SCHEDULEWOW1 = "/sw"
+SLASH_SCHEDULEWOW2 = "/schedulewow"
+if SlashCmdList then
+    SlashCmdList.SCHEDULEWOW = function(msg)
+        msg = strtrim and strtrim((msg or ""):lower()) or ((msg or ""):lower())
+        if msg == "sync" then
+            ns.Print(L.SYNCING)
+            if ns.Comm then ns.Comm:Hello(true) end
+            return
+        end
+        if msg == "demo" then
+            if ns.Demo then ns.Demo:Toggle() end
+            return
+        end
+        local relayArgs = msg:match("^relay%s*(.*)$")
+        if relayArgs then
+            ns:RelaySlash(relayArgs)
+            return
+        end
+        if ns.UI and ns.UI.Toggle then ns.UI:Toggle() end
+    end
+end

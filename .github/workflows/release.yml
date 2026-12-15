@@ -1,0 +1,33 @@
+# Push a tag like v0.4.0 to build ScheduleWoW-v0.4.0.zip and attach it to a GitHub Release.
+# Tags containing "alpha" or "beta" are published as pre-releases.
+# CurseForge / Wago uploads switch on automatically once the project IDs are in the .toc
+# (## X-Curse-Project-ID / ## X-Wago-ID) and the matching secrets exist (see docs/PUBLISHING.md).
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Lua 5.1
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq lua5.1
+      - name: Run test suite
+        run: lua5.1 tests/test_sync.lua
+
+      - name: Package and publish
+        uses: BigWigsMods/packager@01e8631a69c69d7654c788d152630d5fed9e3812 # v2.7.0
+        env:
+          GH_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          WAGO_API_TOKEN: ${{ secrets.WAGO_API_TOKEN }}

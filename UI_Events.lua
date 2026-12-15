@@ -1,0 +1,1207 @@
+-- ScheduleWoW v0.3: Tab 2 — Guild Events weekly grid (shared Theme week grid + light guild
+-- availability heatmap to pick a good time), event cards (status icon, role counts, fill bar,
+-- right-click quick check-in), Create/Edit Event modal (inline validation, delete confirmation),
+-- Event Detail panel (check-in, role-grouped roster with Flex, Invite All Present).
+local _, ns = ...
+local L = ns.L
+local Theme = ns.Theme
+
+local EventsUI = {}
+ns.EventsUI = EventsUI
+
+local C = Theme.C
+local CONTENT_H = Theme.CONTENT_H
+local DAY_W = Theme.DAY_W
+local SIDE_W = Theme.SIDE_W
+
+---------------------------------------------------------------------------
+-- Status Visual Helpers
+---------------------------------------------------------------------------
+local STATUS = {
+    yes   = { bg = C.STATUS_YES_BG,   bd = C.STATUS_YES_BD,   hex = "YES",   label = "STATUS_YES" },
+    maybe = { bg = C.STATUS_MAYBE_BG, bd = C.STATUS_MAYBE_BD, hex = "MAYBE", label = "STATUS_MAYBE" },
+    no    = { bg = C.STATUS_NO_BG,    bd = C.STATUS_NO_BD,    hex = "NO",    label = "STATUS_NO" },
+    none  = { bg = C.STATUS_NONE_BG,  bd = C.STATUS_NONE_BD,  hex = "NONE",  label = "STATUS_NONE" },
+}
+
+local function StatusOf(status)
+    return STATUS[status] or STATUS.none
+end
+
+-- Colored label with ready-check icon (status is never conveyed by color alone).
+local function StatusText(status, iconSize)
+    local s = StatusOf(status)
+    local icon = Theme.StatusIcon(status, iconSize or 12)
+    return (icon ~= "" and (icon .. " ") or "") .. Theme.Color(s.hex, L[s.label])
+end
+
+local function EventSize(ev)
+    local inst = ns.Instances:Get(ev.instanceId)
+    return inst and inst.size or nil
+end
+
+---------------------------------------------------------------------------
+-- Creation (attached to Main UI's leftInset and rightInset)
+---------------------------------------------------------------------------
+function EventsUI:Create(mainUI, leftInset, rightInset)
+    self.ui = mainUI
+    self.selectedEventId = nil
+    self.foldMaybe = false
+    self.foldNo = true
+    self._rosters = {}
+
+    self:CreateGrid(leftInset)
+    self:CreateSidePanel(rightInset)
+end
+
+function EventsUI:Roster(eventId)
+    local r = self._rosters[eventId]
+    if not r then
+        r = ns:GetEventRoster(eventId)
+        self._rosters[eventId] = r
+    end
+    return r
+end
+
+function EventsUI:CreateGrid(parent)
+    local g = Theme.CreateWeekGrid(parent, {
+        minMinutes = 60,
+        previewBg = C.STATUS_NONE_BG,
+        previewBorder = C.BORDER_GOLD,
+        onBeginDrag = function()
+            if EventsUI.modal and EventsUI.modal:IsShown() then EventsUI.modal:Hide() end
+        end,
+        onClick = function(i)
+            EventsUI.selectedEventId = nil
+            EventsUI.ui:SelectDay(i)
+        end,
+        onCreate = function(i, lo, hi) EventsUI:OnGridCreate(i, lo, hi) end,
+    })
+    g.holder:Hide()
+    self.grid = g
+    self.ui.eventsLeft = g.holder
+    self.leftHolder = g.holder
+    self.sf, self.content, self.setScroll, self.cols = g.sf, g.content, g.setScroll, g.cols
+    self.cardPool = Theme.Pool(function() return EventsUI:CreateEventCard() end)
+end
+
+function EventsUI:OnGridCreate(i, lo, hi)
+    local d0 = self.ui.days[i]
+    local s = ns.WallClock(d0, math.floor(lo + 0.5))
+    local e = ns.WallClock(d0, math.floor(hi + 0.5))
+    local now = Theme.Now()
+    if e <= now then self.ui:Notify(L.PAST, "error") return end
+    if s < now then s = math.ceil(now / ns.QUARTER) * ns.QUARTER end
+    if e <= s then e = s + 2 * 3600 end
+    if s > now + ns.MAX_AHEAD then self.ui:Notify(L.TOO_FAR, "error") return end
+    self:OpenCreateModal(s, e)
+end
+
+function EventsUI:SelectEvent(id)
+    local changed = (self.selectedEventId ~= id)
+    self.selectedEventId = id
+    self.ui:Refresh()
+    if changed then Theme.FadeIn(self.side, 0.15) end
+end
+
+function EventsUI:CreateEventCard()
+    local card = CreateFrame("Button", nil, self.content)
+    card:SetFrameLevel(self.grid.baseLevel + 12)
+    card.bg = Theme.Tex(card, "BACKGROUND", C.STATUS_NONE_BG, 0.88)
+    card.bg:SetAllPoints()
+    card.hl = Theme.Tex(card, "ARTWORK", { 1, 1, 1 }, 0.10)
+    card.hl:SetAllPoints()
+    card.hl:SetAlpha(0)
+    card.flash = Theme.Tex(card, "OVERLAY", { 1, 1, 1 }, 0.55)
+    card.flash:SetAllPoints()
+    card.flash:SetAlpha(0)
+    card.bd = Theme.Border(card, C.STATUS_NONE_BD, 0.92)
+
+    card.stripe = Theme.Tex(card, "ARTWORK", C.STATUS_NONE_BD, 1, 1)
+    card.stripe:SetWidth(3)
+    card.stripe:SetPoint("TOPLEFT", 1, -1)
+    card.stripe:SetPoint("BOTTOMLEFT", 1, 1)
+
+    card.title = Theme.Font(card, "GameFontHighlightSmall")
+    card.title:SetPoint("TOPLEFT", 6, -3)
+    card.title:SetJustifyH("LEFT")
+    card.title:SetWordWrap(false)
+
+    card.time = Theme.Font(card, "GameFontHighlightSmall", C.TEXT_LIGHT)
+    card.time:SetPoint("TOPLEFT", card.title, "BOTTOMLEFT", 0, -1)
+    card.time:SetJustifyH("LEFT")
+    card.time:SetWordWrap(false)
+
+    card.counts = Theme.Font(card, "GameFontNormalSmall", C.GOLD)
+    card.counts:SetPoint("TOPLEFT", card.time, "BOTTOMLEFT", 0, -2)
+    card.counts:SetJustifyH("LEFT")
+    card.counts:SetWordWrap(false)
+
+    -- Present / group size bar
+    card.fillBg = Theme.Tex(card, "ARTWORK", { 0, 0, 0 }, 0.45, 1)
+    card.fillBg:SetHeight(2)
+    card.fillBg:SetPoint("BOTTOMLEFT", 5, 2)
+    card.fillBg:SetPoint("BOTTOMRIGHT", -3, 2)
+    card.fill = Theme.Tex(card, "ARTWORK", C.GOLD, 0.95, 2)
+    card.fill:SetHeight(2)
+    card.fill:SetPoint("BOTTOMLEFT", 5, 2)
+
+    card:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+    card:SetScript("OnClick", function(selfCard, button)
+        if not selfCard.ev then return end
+        if button == "RightButton" then
+            EventsUI:OpenQuickMenu(selfCard)
+        else
+            EventsUI:SelectEvent(selfCard.ev.id)
+        end
+    end)
+
+    card:SetScript("OnEnter", function(selfCard)
+        Theme.HoverIn(selfCard.hl)
+        local ev = selfCard.ev
+        if not ev or EventsUI.ui:IsDragging() then return end
+        local roster = EventsUI:Roster(ev.id)
+        local myStatus = roster.myRsvp and roster.myRsvp.status or "none"
+        local size = EventSize(ev)
+
+        GameTooltip:SetOwner(selfCard, "ANCHOR_RIGHT")
+        local titleLine = ns.GetEventTitle(ev)
+        if size then titleLine = titleLine .. " (" .. string.format(L.PLAYERS_SHORT, size) .. ")" end
+        GameTooltip:AddLine(titleLine, 1, 0.82, 0)
+        GameTooltip:AddLine(Theme.LongDate(ev.startTs) .. ", " .. Theme.HM(ev.startTs) .. " - " .. Theme.HM(ev.endTs), 1, 1, 1)
+        GameTooltip:AddLine(string.format(L.EVENT_ORGANIZER, ns.FormatPlayerName(ev.author, ev.class, ev.level)), 0.85, 0.88, 0.94)
+        if ev.note and ev.note ~= "" then
+            GameTooltip:AddLine(ev.note, 0.92, 0.86, 0.68, true)
+        end
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine(string.format(L.ROSTER_COUNTS, #roster.yes, #roster.maybe, #roster.no), 0.9, 0.95, 1)
+        GameTooltip:AddLine(Theme.RoleCountsIcons(roster.roleCounts, 12), 1, 0.82, 0)
+        GameTooltip:AddLine(L.MY_CHECKIN .. ": " .. StatusText(myStatus), 1, 1, 1)
+        GameTooltip:AddLine(L.TOOLTIP_EVENT, 0.6, 0.65, 0.72, true)
+        GameTooltip:Show()
+    end)
+    card:SetScript("OnLeave", function(selfCard)
+        Theme.HoverOut(selfCard.hl)
+        GameTooltip:Hide()
+    end)
+    return card
+end
+
+---------------------------------------------------------------------------
+-- Quick actions (right-click on a card)
+---------------------------------------------------------------------------
+function EventsUI:QuickCheckin(eventId, status)
+    local my = ns:GetEventRoster(eventId).myRsvp
+    local roles = (my and my.roles and my.roles > 0) and my.roles or (ns.db.lastRoles or ns.ROLE_DPS)
+    if ns:SetMyRSVP(eventId, status, roles) then
+        self.ui:Notify(string.format(L.CHECKIN_SAVED, StatusText(status)), "success")
+    end
+end
+
+function EventsUI:OpenQuickMenu(card)
+    local ev = card.ev
+    if not ev then return end
+    local items = { { title = ns.GetEventTitle(ev) } }
+    for _, st in ipairs({ "yes", "maybe", "no" }) do
+        items[#items + 1] = {
+            text = StatusText(st),
+            radio = true,
+            checked = function()
+                local my = ns:GetEventRoster(ev.id).myRsvp
+                return my ~= nil and my.status == st
+            end,
+            func = function() EventsUI:QuickCheckin(ev.id, st) end,
+        }
+    end
+    if ev.author == ns.me then
+        items[#items + 1] = { divider = true }
+        items[#items + 1] = { text = L.EDIT, func = function() EventsUI:OpenEditModal(ev) end }
+        items[#items + 1] = { text = L.DELETE, func = function() EventsUI:ConfirmDelete(ev) end }
+    end
+    if not Theme.ContextMenu(card, items) then
+        self:SelectEvent(ev.id)
+    end
+end
+
+function EventsUI:FindCard(eventId)
+    for i = 1, self.cardPool.used do
+        local c = self.cardPool.items[i]
+        if c.ev and c.ev.id == eventId then return c end
+    end
+    return nil
+end
+
+function EventsUI:ConfirmDelete(ev, onDone)
+    if not ev then return end
+    Theme.Confirm(string.format(L.CONFIRM_DELETE_EVENT, ns.GetEventTitle(ev)), function()
+        self.grid:FadeOutRegion(self:FindCard(ev.id), C.STATUS_NONE_BG)
+        if ns:DeleteEvent(ev.id) then
+            if self.selectedEventId == ev.id then self.selectedEventId = nil end
+            self.ui:Notify(L.EVENT_DELETED, "info")
+            if onDone then onDone() end
+        end
+    end)
+end
+
+---------------------------------------------------------------------------
+-- Tab 2 Right: Event Overview List OR Selected Event Detail (Check-in & Roster)
+---------------------------------------------------------------------------
+function EventsUI:CreateSidePanel(parent)
+    local side = CreateFrame("Frame", nil, parent)
+    side:SetPoint("TOPLEFT", 4, -4)
+    side:SetPoint("BOTTOMRIGHT", -4, 4)
+    side:Hide()
+    self.ui.eventsSide = side
+    self.side = side
+
+    -- MODE A: Weekly Overview List (no event selected)
+    local ov = CreateFrame("Frame", nil, side)
+    ov:SetAllPoints()
+    self.overviewPane = ov
+
+    local ovTitle = Theme.Font(ov, "GameFontNormalLarge", C.GOLD)
+    ovTitle:SetPoint("TOPLEFT", 8, -8)
+    ovTitle:SetText(L.EVENTS_WEEK_LIST)
+
+    self.ovCount = Theme.Font(ov, "GameFontHighlightSmall", C.TEXT_MUTED)
+    self.ovCount:SetPoint("TOPRIGHT", -8, -11)
+
+    local ovHint = Theme.Font(ov, "GameFontHighlightSmall", C.TEXT_MUTED)
+    ovHint:SetPoint("TOPLEFT", ovTitle, "BOTTOMLEFT", 0, -3)
+    ovHint:SetWidth(SIDE_W - 24)
+    ovHint:SetJustifyH("LEFT")
+    ovHint:SetText(L.EVENT_SELECT_HINT)
+
+    local ovSf, ovContent, ovSb, ovSetScroll, ovUpdateThumb = Theme.CreateScrollArea(ov, 56)
+    ovSf:SetPoint("TOPLEFT", 6, -54)
+    ovSf:SetPoint("BOTTOMRIGHT", -22, 6)
+    ovContent:SetWidth(SIDE_W - 36)
+    ovSb:SetPoint("TOPRIGHT", ov, "TOPRIGHT", -4, -56)
+    ovSb:SetPoint("BOTTOMRIGHT", ov, "BOTTOMRIGHT", -4, 8)
+    self.ovSf, self.ovContent, self.ovSetScroll, self.ovUpdateThumb = ovSf, ovContent, ovSetScroll, ovUpdateThumb
+
+    self.ovEmpty = Theme.Font(ov, "GameFontDisableSmall")
+    self.ovEmpty:SetPoint("TOP", ov, "TOP", 0, -130)
+    self.ovEmpty:SetWidth(SIDE_W - 36)
+    self.ovEmpty:SetJustifyH("CENTER")
+    self.ovEmpty:SetText(L.NO_EVENTS)
+
+    self.ovRowPool = Theme.Pool(function() return EventsUI:CreateOverviewRow() end)
+
+    -- MODE B: Selected Event Detail
+    local det = CreateFrame("Frame", nil, side)
+    det:SetAllPoints()
+    det:Hide()
+    self.detailPane = det
+
+    local hdr = CreateFrame("Frame", nil, det)
+    hdr:SetPoint("TOPLEFT", 6, -6)
+    hdr:SetPoint("TOPRIGHT", -6, -6)
+    hdr:SetHeight(118)
+    Theme.Tex(hdr, "BACKGROUND", C.BG_CARD, 0.94):SetAllPoints()
+    Theme.Border(hdr, C.BORDER, 0.80)
+    self.detHeader = hdr
+
+    local backBtn = Theme.ArrowButton(hdr, "prev", 24)
+    backBtn:SetPoint("TOPLEFT", 4, -4)
+    backBtn:SetScript("OnClick", function() EventsUI:SelectEvent(nil) end)
+
+    self.detTitle = Theme.Font(hdr, "GameFontNormalLarge", C.GOLD)
+    self.detTitle:SetPoint("LEFT", backBtn, "RIGHT", 4, 0)
+    self.detTitle:SetWidth(SIDE_W - 60)
+    self.detTitle:SetJustifyH("LEFT")
+    self.detTitle:SetWordWrap(false)
+
+    self.detWhen = Theme.Font(hdr, "GameFontHighlightSmall")
+    self.detWhen:SetPoint("TOPLEFT", 8, -30)
+    self.detWhen:SetWidth(SIDE_W - 36)
+    self.detWhen:SetJustifyH("LEFT")
+
+    self.detAuthor = Theme.Font(hdr, "GameFontDisableSmall", C.TEXT_MUTED)
+    self.detAuthor:SetPoint("TOPLEFT", self.detWhen, "BOTTOMLEFT", 0, -2)
+    self.detAuthor:SetWidth(SIDE_W - 36)
+    self.detAuthor:SetJustifyH("LEFT")
+    self.detAuthor:SetWordWrap(false)
+
+    self.detNote = Theme.Font(hdr, "GameFontHighlightSmall", { 0.90, 0.84, 0.66 })
+    self.detNote:SetPoint("TOPLEFT", self.detAuthor, "BOTTOMLEFT", 0, -4)
+    self.detNote:SetWidth(SIDE_W - 36)
+    self.detNote:SetJustifyH("LEFT")
+    self.detNote:SetMaxLines(2)
+
+    self.detEditBtn = Theme.SmallButton(hdr, L.EDIT, 68, 20)
+    self.detEditBtn:SetPoint("BOTTOMRIGHT", -90, 6)
+    self.detEditBtn:SetScript("OnClick", function()
+        local events = ns:Events()
+        local ev = events and events[EventsUI.selectedEventId]
+        if ev then EventsUI:OpenEditModal(ev) end
+    end)
+
+    self.detDelBtn = Theme.SmallButton(hdr, L.DELETE, 80, 20)
+    self.detDelBtn:SetPoint("BOTTOMRIGHT", -6, 6)
+    self.detDelBtn:SetScript("OnClick", function()
+        local events = ns:Events()
+        EventsUI:ConfirmDelete(events and events[EventsUI.selectedEventId])
+    end)
+
+    -- My Check-in Card
+    local chk = CreateFrame("Frame", nil, det)
+    chk:SetPoint("TOPLEFT", hdr, "BOTTOMLEFT", 0, -6)
+    chk:SetPoint("TOPRIGHT", hdr, "BOTTOMRIGHT", 0, -6)
+    chk:SetHeight(84)
+    Theme.Tex(chk, "BACKGROUND", C.BG_CARD, 0.94):SetAllPoints()
+    Theme.Border(chk, C.BORDER_GOLD, 0.72)
+    self.checkinBox = chk
+
+    local chkTitle = Theme.Font(chk, "GameFontNormal", C.GOLD)
+    chkTitle:SetPoint("TOPLEFT", 8, -7)
+    chkTitle:SetText(L.MY_CHECKIN)
+
+    self.myStatusLabel = Theme.Font(chk, "GameFontHighlightSmall")
+    self.myStatusLabel:SetPoint("TOPRIGHT", -8, -7)
+
+    self.rsvpRoleChecks = {}
+    for k, roleInfo in ipairs(ns.ROLES) do
+        local cb = Theme.CreateRoleCheckbox(chk, roleInfo)
+        cb:SetPoint("TOPLEFT", 6 + (k - 1) * 94, -26)
+        cb:SetScript("OnClick", function() EventsUI:OnCheckinRoleToggled() end)
+        self.rsvpRoleChecks[k] = cb
+    end
+
+    local btnW = math.floor((SIDE_W - 44) / 3)
+    self.btnYes = Theme.Chip(chk, StatusText("yes"), btnW, 22, function() EventsUI:CommitCheckin("yes") end)
+    self.btnYes:SetPoint("BOTTOMLEFT", 8, 7)
+    self.btnMaybe = Theme.Chip(chk, StatusText("maybe"), btnW, 22, function() EventsUI:CommitCheckin("maybe") end)
+    self.btnMaybe:SetPoint("LEFT", self.btnYes, "RIGHT", 4, 0)
+    self.btnNo = Theme.Chip(chk, StatusText("no"), btnW, 22, function() EventsUI:CommitCheckin("no") end)
+    self.btnNo:SetPoint("LEFT", self.btnMaybe, "RIGHT", 4, 0)
+    self.statusBtns = { yes = self.btnYes, maybe = self.btnMaybe, no = self.btnNo }
+
+    self.rosterCountsText = Theme.Font(det, "GameFontHighlightSmall")
+    self.rosterCountsText:SetPoint("TOPLEFT", chk, "BOTTOMLEFT", 2, -8)
+    self.rosterCountsText:SetPoint("TOPRIGHT", chk, "BOTTOMRIGHT", -2, -8)
+    self.rosterCountsText:SetJustifyH("LEFT")
+
+    self.inviteAllBtn = CreateFrame("Button", nil, det, "UIPanelButtonTemplate")
+    self.inviteAllBtn:SetHeight(22)
+    self.inviteAllBtn:SetPoint("TOPLEFT", self.rosterCountsText, "BOTTOMLEFT", -2, -5)
+    self.inviteAllBtn:SetPoint("TOPRIGHT", self.rosterCountsText, "BOTTOMRIGHT", 2, -5)
+    self.inviteAllBtn:SetText(L.INVITE_ALL)
+    self.inviteAllBtn:SetScript("OnClick", function()
+        if EventsUI.selectedEventId then
+            ns.GroupInvite:InviteEventPresent(EventsUI.selectedEventId)
+        end
+    end)
+
+    local rsf, rcontent, rsb, rsetScroll, rupdateThumb = Theme.CreateScrollArea(det, 36)
+    rsf:SetPoint("TOPLEFT", self.inviteAllBtn, "BOTTOMLEFT", 0, -6)
+    rsf:SetPoint("BOTTOMRIGHT", -22, 6)
+    rcontent:SetWidth(SIDE_W - 36)
+    rsb:SetPoint("TOPRIGHT", self.inviteAllBtn, "BOTTOMRIGHT", 2, -8)
+    rsb:SetPoint("BOTTOMRIGHT", det, "BOTTOMRIGHT", -4, 8)
+    self.rosterSf, self.rosterContent, self.rosterSetScroll, self.rosterUpdateThumb = rsf, rcontent, rsetScroll, rupdateThumb
+
+    self.rosterHeaderPool = Theme.Pool(function() return EventsUI:CreateRosterSectionHeader() end)
+    self.rosterRowPool = Theme.Pool(function() return EventsUI:CreateRosterPlayerRow() end)
+end
+
+function EventsUI:CreateOverviewRow()
+    local row = CreateFrame("Button", nil, self.ovContent)
+    row:SetSize(SIDE_W - 38, 52)
+    row.bg = Theme.Tex(row, "BACKGROUND", C.BG_CARD, 0.92)
+    row.bg:SetAllPoints()
+    row.hl = Theme.Tex(row, "ARTWORK", C.HOVER, 0.09)
+    row.hl:SetAllPoints()
+    row.hl:SetAlpha(0)
+    row.bd = Theme.Border(row, C.BORDER_SOFT, 0.70)
+    row.stripe = Theme.Tex(row, "ARTWORK", C.STATUS_NONE_BD, 1, 1)
+    row.stripe:SetWidth(3)
+    row.stripe:SetPoint("TOPLEFT", 1, -1)
+    row.stripe:SetPoint("BOTTOMLEFT", 1, 1)
+
+    row.title = Theme.Font(row, "GameFontNormal", C.GOLD)
+    row.title:SetPoint("TOPLEFT", 8, -5)
+    row.title:SetWidth(SIDE_W - 138)
+    row.title:SetJustifyH("LEFT")
+    row.title:SetWordWrap(false)
+
+    row.status = Theme.Font(row, "GameFontHighlightSmall")
+    row.status:SetPoint("TOPRIGHT", -6, -6)
+
+    row.when = Theme.Font(row, "GameFontHighlightSmall")
+    row.when:SetPoint("TOPLEFT", row.title, "BOTTOMLEFT", 0, -2)
+    row.when:SetJustifyH("LEFT")
+
+    row.counts = Theme.Font(row, "GameFontHighlightSmall", C.TEXT_LIGHT)
+    row.counts:SetPoint("BOTTOMRIGHT", -6, 4)
+
+    row:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+    row:SetScript("OnClick", function(selfRow, button)
+        if not selfRow.ev then return end
+        if button == "RightButton" then
+            EventsUI:OpenQuickMenu(selfRow)
+        else
+            EventsUI:SelectEvent(selfRow.ev.id)
+        end
+    end)
+    row:SetScript("OnEnter", function(selfRow) Theme.HoverIn(selfRow.hl) end)
+    row:SetScript("OnLeave", function(selfRow) Theme.HoverOut(selfRow.hl) end)
+    return row
+end
+
+function EventsUI:CreateRosterSectionHeader()
+    local btn = CreateFrame("Button", nil, self.rosterContent)
+    btn:SetSize(SIDE_W - 38, 20)
+    btn.bg = Theme.Tex(btn, "BACKGROUND", C.BG_CARD_ALT, 0.95)
+    btn.bg:SetAllPoints()
+    btn.hl = Theme.Tex(btn, "ARTWORK", C.HOVER, 0.09)
+    btn.hl:SetAllPoints()
+    btn.hl:SetAlpha(0)
+    btn.txt = Theme.Font(btn, "GameFontNormalSmall", C.GOLD)
+    btn.txt:SetPoint("LEFT", 6, 0)
+    btn.txt:SetJustifyH("LEFT")
+    btn:SetScript("OnEnter", function(selfB) if selfB.clickable then Theme.HoverIn(selfB.hl) end end)
+    btn:SetScript("OnLeave", function(selfB) Theme.HoverOut(selfB.hl) end)
+    return btn
+end
+
+function EventsUI:CreateRosterPlayerRow()
+    local row = CreateFrame("Frame", nil, self.rosterContent)
+    row:SetSize(SIDE_W - 38, 26)
+    row.bg = Theme.Tex(row, "BACKGROUND", C.BG_CARD, 0.65)
+    row.bg:SetAllPoints()
+    row.hl = Theme.Tex(row, "ARTWORK", C.HOVER, 0.08)
+    row.hl:SetAllPoints()
+    row.hl:SetAlpha(0)
+    local sep = Theme.Tex(row, "BORDER", C.BORDER_SOFT, 0.35)
+    sep:SetHeight(1)
+    sep:SetPoint("BOTTOMLEFT")
+    sep:SetPoint("BOTTOMRIGHT")
+    row:EnableMouse(true)
+
+    row.name = Theme.Font(row, "GameFontHighlightSmall")
+    row.name:SetPoint("LEFT", 5, 0)
+    row.name:SetPoint("RIGHT", row, "RIGHT", -104, 0)
+    row.name:SetJustifyH("LEFT")
+    row.name:SetWordWrap(false)
+
+    row.inv = Theme.SmallButton(row, L.INVITE, 56, 20)
+    row.inv:SetPoint("RIGHT", -44, 0)
+    row.inv:SetScript("OnClick", function() ns.InvitePlayer(row.who) end)
+    row.inv:SetAlpha(0.80)
+
+    row.msg = Theme.SmallButton(row, L.WHISPER, 38, 20)
+    row.msg:SetPoint("LEFT", row.inv, "RIGHT", 2, 0)
+    row.msg:SetScript("OnClick", function() ns.WhisperPlayer(row.who) end)
+    row.msg:SetAlpha(0.80)
+
+    Theme.HoverGroup(row, function(selfRow)
+        Theme.HoverIn(selfRow.hl)
+        selfRow.inv:SetAlpha(1)
+        selfRow.msg:SetAlpha(1)
+    end, function(selfRow)
+        Theme.HoverOut(selfRow.hl)
+        selfRow.inv:SetAlpha(0.80)
+        selfRow.msg:SetAlpha(0.80)
+    end, { row.inv, row.msg })
+    return row
+end
+
+---------------------------------------------------------------------------
+-- Check-in Interaction Logic
+---------------------------------------------------------------------------
+function EventsUI:GetCheckedRoles()
+    local mask = 0
+    for _, cb in ipairs(self.rsvpRoleChecks or {}) do
+        if cb:GetChecked() then mask = bit.bor(mask, cb.bit) end
+    end
+    return mask
+end
+
+function EventsUI:CommitCheckin(status)
+    if not self.selectedEventId then return end
+    local roles = self:GetCheckedRoles()
+    if (status == "yes" or status == "maybe") and roles == 0 then
+        Theme.Shake(self.checkinBox)
+        self.ui:Notify(L.NO_ROLE, "error")
+        return
+    end
+    if ns:SetMyRSVP(self.selectedEventId, status, roles) then
+        Theme.Flash(self.statusBtns[status] and self.statusBtns[status].flash, 0.5)
+        self.ui:Notify(string.format(L.CHECKIN_SAVED, StatusText(status)), "success")
+    end
+end
+
+function EventsUI:OnCheckinRoleToggled()
+    if not self.selectedEventId then return end
+    local my = ns:GetEventRoster(self.selectedEventId).myRsvp
+    if not my then return end
+    local roles = self:GetCheckedRoles()
+    if (my.status == "yes" or my.status == "maybe") and roles > 0 then
+        ns:SetMyRSVP(self.selectedEventId, my.status, roles)
+    end
+end
+
+---------------------------------------------------------------------------
+-- Rendering (Grid + Side Panel)
+---------------------------------------------------------------------------
+function EventsUI:Refresh(now, today, blocked)
+    if not self.leftHolder then return end
+    self._rosters = {}
+    local ui = self.ui
+    self.grid:UpdateTimeOverlays(ui.days, now, today, ui.selectedDay)
+    self.grid:SetBlocked(blocked)
+    -- Light availability heat (everyone, me included) helps pick a time for a new event.
+    self.grid:RenderHeat(ui.days, ns:Slots(), { maxAlpha = 0.16 })
+    self:RenderGrid()
+    self:RenderSide()
+end
+
+local function EventSignature(ev, roster)
+    -- The sum of every RSVP rev changes whenever anyone's status or roles change
+    local my = roster.myRsvp
+    local revSum = 0
+    for _, list in ipairs({ roster.yes, roster.maybe, roster.no }) do
+        for _, rv in ipairs(list) do revSum = revSum + (rv.rev or 0) end
+    end
+    return table.concat({ ev.rev, #roster.yes, #roster.maybe, #roster.no, my and my.rev or 0, revSum }, ":")
+end
+
+function EventsUI:RenderGrid()
+    Theme.ReleaseAll(self.cardPool)
+    local events = ns:Events()
+    local counts = {}
+    if not events then
+        self.ui:SetHeaderBadges(nil)
+        return
+    end
+
+    local seed = (self.seen == nil)
+    local seen = self.seen or {}
+    self.seen = seen
+    local rendered = {} -- id -> signature; committed to `seen` after ALL segments were drawn
+
+    for i, col in ipairs(self.cols) do
+        local d0 = self.ui.days[i]
+        local d1 = Theme.AddDays(d0, 1)
+        local len = d1 - d0
+        local dayItems = {}
+
+        for _, ev in pairs(events) do
+            if not ev.deleted and ev.startTs < d1 and ev.endTs > d0 then
+                dayItems[#dayItems + 1] = {
+                    id = ev.id,
+                    startTs = math.max(ev.startTs, d0),
+                    endTs = math.min(ev.endTs, d1),
+                    ev = ev,
+                }
+            end
+        end
+        counts[i] = #dayItems
+
+        Theme.LayoutLanes(dayItems)
+        local availW = DAY_W - 4
+        for _, it in ipairs(dayItems) do
+            local ev = it.ev
+            local roster = self:Roster(ev.id)
+            local myStatus = roster.myRsvp and roster.myRsvp.status or "none"
+            local st = StatusOf(myStatus)
+            local isSel = (ev.id == self.selectedEventId)
+
+            local y0 = (it.startTs - d0) / len * CONTENT_H
+            local y1 = (it.endTs - d0) / len * CONTENT_H
+            local h = math.max(1, y1 - y0)
+            local xOff, laneW = Theme.LaneBounds(it, availW)
+
+            local card = Theme.Acquire(self.cardPool)
+            card.ev = ev
+            card:ClearAllPoints()
+            card:SetPoint("TOPLEFT", col, "TOPLEFT", xOff, -y0)
+            card:SetSize(laneW, h)
+            card.bg:SetColorTexture(st.bg[1], st.bg[2], st.bg[3], st.bg[4])
+            Theme.SetBorderColor(card.bd, isSel and C.BORDER_GOLD or st.bd, 0.98)
+            card.stripe:SetColorTexture(st.bd[1], st.bd[2], st.bd[3], 1)
+            card.stripe:SetShown(laneW >= 6)
+
+            local icon = Theme.StatusIcon(myStatus, 11)
+            card.title:SetWidth(math.max(1, laneW - 9))
+            card.title:SetText((icon ~= "" and (icon .. " ") or "") .. ns.GetEventTitle(ev))
+            card.title:SetShown(h >= 17 and laneW >= 24)
+            Theme.SetGridTime(card.time, ev.startTs, ev.endTs, h >= 35 and laneW - 9 or 0)
+            card.counts:SetText(Theme.RoleCountsIcons(roster.roleCounts, 10, " "))
+            card.counts:SetShown(h >= 50 and card.counts:GetStringWidth() <= laneW - 9)
+
+            local size = EventSize(ev)
+            if size and h >= 24 and laneW >= 14 then
+                local frac = math.min(1, #roster.yes / size)
+                card.fill:SetWidth(math.max(1, (laneW - 8) * frac))
+                card.fill:SetShown(frac > 0)
+                card.fillBg:Show()
+            else
+                card.fill:Hide()
+                card.fillBg:Hide()
+            end
+
+            local sig = EventSignature(ev, roster)
+            if not seed and seen[ev.id] ~= sig then Theme.Flash(card.flash) end
+            rendered[ev.id] = sig
+        end
+    end
+    for id, sig in pairs(rendered) do seen[id] = sig end
+    for id in pairs(seen) do
+        if not events[id] then seen[id] = nil end
+    end
+    self.ui:SetHeaderBadges(counts)
+end
+
+function EventsUI:RenderSide()
+    local events = ns:Events()
+    local ev = (events and self.selectedEventId) and events[self.selectedEventId] or nil
+    if ev and ev.deleted then
+        self.selectedEventId = nil
+        ev = nil
+    end
+
+    if not ev then
+        self.detailPane:Hide()
+        self.overviewPane:Show()
+        self:RenderOverviewList()
+        return
+    end
+
+    self.overviewPane:Hide()
+    self.detailPane:Show()
+    self:RenderEventDetail(ev)
+end
+
+function EventsUI:RenderOverviewList()
+    Theme.ReleaseAll(self.ovRowPool)
+    local events = ns:Events()
+    if not events then
+        self.ovCount:SetText("")
+        self.ovEmpty:SetText(L.NOT_IN_GUILD)
+        self.ovEmpty:Show()
+        self.ovContent:SetHeight(10)
+        self.ovUpdateThumb()
+        return
+    end
+
+    local w0 = self.ui.days[1]
+    local w1 = Theme.AddDays(self.ui.days[7], 1)
+    local list = {}
+    for _, ev in pairs(events) do
+        if not ev.deleted and ev.startTs < w1 and ev.endTs > w0 then
+            list[#list + 1] = ev
+        end
+    end
+    table.sort(list, function(a, b)
+        if a.startTs ~= b.startTs then return a.startTs < b.startTs end
+        return a.id < b.id
+    end)
+    self.ovCount:SetText(#list > 0 and string.format(L.EVENTS_COUNT, #list) or "")
+
+    local y = 0
+    for _, ev in ipairs(list) do
+        local roster = self:Roster(ev.id)
+        local myStatus = roster.myRsvp and roster.myRsvp.status or "none"
+        local st = StatusOf(myStatus)
+
+        local row = Theme.Acquire(self.ovRowPool)
+        row.ev = ev
+        row:ClearAllPoints()
+        row:SetPoint("TOPLEFT", self.ovContent, "TOPLEFT", 0, -y)
+        row.stripe:SetColorTexture(st.bd[1], st.bd[2], st.bd[3], 1)
+        row.title:SetText(ns.GetEventTitle(ev))
+        row.status:SetText(StatusText(myStatus, 11))
+        row.when:SetText(Theme.LongDate(ev.startTs) .. "  " .. Theme.HM(ev.startTs) .. "-" .. Theme.HM(ev.endTs))
+        local size = EventSize(ev)
+        local present = size and Theme.Color("GOLD", #roster.yes .. "/" .. size) .. "   " or ""
+        row.counts:SetText(present .. Theme.RoleCountsIcons(roster.roleCounts, 11))
+        y = y + 56
+    end
+
+    self.ovContent:SetHeight(math.max(10, y))
+    self.ovUpdateThumb()
+    self.ovEmpty:SetText(L.NO_EVENTS)
+    self.ovEmpty:SetShown(#list == 0)
+end
+
+function EventsUI:RenderEventDetail(ev)
+    local roster = self:Roster(ev.id)
+    local inst = ns.Instances:Get(ev.instanceId)
+
+    local titleStr = ns.GetEventTitle(ev)
+    if inst then
+        titleStr = titleStr .. " " .. Theme.Color("MUTED", "(" .. string.format(L.PLAYERS_SHORT, inst.size) .. ")")
+        if inst.forever then
+            titleStr = titleStr .. " " .. Theme.Color("CYAN", "[" .. L.FOREVER_TAG .. "]")
+        end
+    end
+    self.detTitle:SetText(titleStr)
+    self.detWhen:SetText(Theme.LongDate(ev.startTs) .. ", " .. Theme.HM(ev.startTs) .. " - " .. Theme.HM(ev.endTs))
+    self.detAuthor:SetText(string.format(L.EVENT_ORGANIZER, ns.FormatPlayerName(ev.author, ev.class, ev.level)))
+    if ev.note and ev.note ~= "" then
+        self.detNote:SetText(ev.note)
+        self.detNote:Show()
+    else
+        self.detNote:SetText("")
+        self.detNote:Hide()
+    end
+
+    local isAuthor = (ev.author == ns.me)
+    self.detHeader:SetHeight(66 + (self.detNote:IsShown() and 30 or 0) + (isAuthor and 26 or 0))
+    self.detEditBtn:SetShown(isAuthor)
+    self.detDelBtn:SetShown(isAuthor)
+
+    local my = roster.myRsvp
+    local myStatus = my and my.status or "none"
+    self.myStatusLabel:SetText(StatusText(myStatus))
+
+    local rolesToShow = (my and my.roles and my.roles > 0) and my.roles or (ns.db.lastRoles or ns.ROLE_DPS)
+    for _, cb in ipairs(self.rsvpRoleChecks) do
+        cb:SetChecked(ns.HasBit(rolesToShow, cb.bit))
+    end
+
+    Theme.SetChipActive(self.btnYes,   myStatus == "yes",   C.STATUS_YES_BD,   C.STATUS_YES_BG)
+    Theme.SetChipActive(self.btnMaybe, myStatus == "maybe", C.STATUS_MAYBE_BD, C.STATUS_MAYBE_BG)
+    Theme.SetChipActive(self.btnNo,    myStatus == "no",    C.STATUS_NO_BD,    C.STATUS_NO_BG)
+
+    local countsLine = string.format(L.ROSTER_COUNTS, #roster.yes, #roster.maybe, #roster.no)
+    if inst then countsLine = countsLine .. "   " .. Theme.Color("GOLD", #roster.yes .. "/" .. inst.size) end
+    self.rosterCountsText:SetText(countsLine)
+    self.inviteAllBtn:SetEnabled(#roster.yes > 0)
+
+    Theme.ReleaseAll(self.rosterHeaderPool)
+    Theme.ReleaseAll(self.rosterRowPool)
+
+    local y = 0
+    local function AddHeader(text, color, onClick)
+        local h = Theme.Acquire(self.rosterHeaderPool)
+        h:ClearAllPoints()
+        h:SetPoint("TOPLEFT", self.rosterContent, "TOPLEFT", 0, -y)
+        h.txt:SetText(text)
+        local c = color or C.GOLD
+        h.txt:SetTextColor(c[1], c[2], c[3])
+        h:SetScript("OnClick", onClick)
+        h.clickable = onClick ~= nil
+        h:EnableMouse(onClick ~= nil)
+        y = y + 22
+    end
+
+    local function AddPlayerRow(rv)
+        local row = Theme.Acquire(self.rosterRowPool)
+        row.who = rv.player
+        row:ClearAllPoints()
+        row:SetPoint("TOPLEFT", self.rosterContent, "TOPLEFT", 0, -y)
+        local icons = rv.roles > 0 and (ns.RoleIconsInline(rv.roles, 13) .. " ") or ""
+        local flexTag = ns.CountBits(rv.roles) > 1 and (" " .. Theme.Color("CYAN", "[" .. L.FLEX_TAG .. "]")) or ""
+        row.name:SetText(icons .. ns.FormatPlayerName(rv.player, rv.class, rv.level) .. flexTag)
+        local isMe = (rv.player == ns.me)
+        row.inv:SetShown(not isMe)
+        row.msg:SetShown(not isMe)
+        y = y + 27
+    end
+
+    -- Present grouped by primary role, with flex capability counts in headers
+    for _, roleInfo in ipairs(ns.ROLES) do
+        local list = roster.byRole[roleInfo.bit]
+        local flexN = roster.flexCounts[roleInfo.bit] or 0
+        if #list > 0 or flexN > 0 then
+            local iconPrefix = ns.RoleIconsInline(roleInfo.bit, 13) .. " "
+            local title = flexN > 0
+                and string.format(L.ROSTER_FLEX_FMT, L[roleInfo.label], #list, flexN)
+                or string.format(L.ROSTER_GROUP_FMT, L[roleInfo.label], #list)
+            AddHeader(iconPrefix .. title, C.GOLD, nil)
+            for _, rv in ipairs(list) do AddPlayerRow(rv) end
+            y = y + 3
+        end
+    end
+
+    local function FoldIcon(folded) return Theme.Icon(folded and Theme.ICON.PLUS or Theme.ICON.MINUS, 12) .. " " end
+
+    if #roster.maybe > 0 then
+        AddHeader(FoldIcon(self.foldMaybe) .. Theme.StatusIcon("maybe", 12) .. " " .. L.STATUS_MAYBE .. " (" .. #roster.maybe .. ")",
+            C.STATUS_MAYBE_BD, function()
+                EventsUI.foldMaybe = not EventsUI.foldMaybe
+                EventsUI:RenderEventDetail(ev)
+            end)
+        if not self.foldMaybe then
+            for _, rv in ipairs(roster.maybe) do AddPlayerRow(rv) end
+        end
+        y = y + 3
+    end
+
+    if #roster.no > 0 then
+        AddHeader(FoldIcon(self.foldNo) .. Theme.StatusIcon("no", 12) .. " " .. L.STATUS_NO .. " (" .. #roster.no .. ")",
+            C.STATUS_NO_BD, function()
+                EventsUI.foldNo = not EventsUI.foldNo
+                EventsUI:RenderEventDetail(ev)
+            end)
+        if not self.foldNo then
+            for _, rv in ipairs(roster.no) do AddPlayerRow(rv) end
+        end
+    end
+
+    self.rosterContent:SetHeight(math.max(10, y))
+    self.rosterUpdateThumb()
+end
+
+---------------------------------------------------------------------------
+-- Create / Edit Event Modal
+---------------------------------------------------------------------------
+function EventsUI:CreateModal()
+    local m = Theme.CreateDialog("ScheduleWoWEventModal", self.ui.frame, L.CREATE_EVENT, 424, 524)
+    m:ClearAllPoints()
+    m:SetPoint("TOPRIGHT", self.ui.frame, "TOPRIGHT", -8, -26)
+    m.mode = "raid"          -- "raid" | "dungeon" | "custom"
+    m.selectedInstId = "bd"
+    m.dayTs = Theme.DayStart(Theme.Now())
+    m.startMin = 20 * 60 + 30
+    m.endMin = 23 * 60
+
+    local typeLbl = Theme.Font(m, "GameFontNormal", C.GOLD)
+    typeLbl:SetPoint("TOPLEFT", 18, -34)
+    typeLbl:SetText(L.EVENT_INSTANCE)
+
+    m.modeBtns = {}
+    local modes = {
+        { key = "raid",    label = L.EVENT_TYPE_RAID },
+        { key = "dungeon", label = L.EVENT_TYPE_DUNGEON },
+        { key = "custom",  label = L.EVENT_TYPE_CUSTOM },
+    }
+    for idx, info in ipairs(modes) do
+        local b = Theme.Chip(m, info.label, 122, 22, function()
+            if m.mode ~= info.key then
+                m.mode = info.key
+                EventsUI:RefreshModalMode()
+                Theme.FadeIn(m.mode == "custom" and m.titleBox or m.instInset, 0.14)
+            end
+        end)
+        b:SetPoint("TOPLEFT", 18 + (idx - 1) * 130, -54)
+        b.key = info.key
+        m.modeBtns[idx] = b
+    end
+
+    local instInset = Theme.CreateInset(m)
+    instInset:SetPoint("TOPLEFT", 18, -82)
+    instInset:SetPoint("TOPRIGHT", -18, -82)
+    instInset:SetHeight(204)
+    m.instInset = instInset
+
+    local isf, icontent, isb, isetScroll, iupdateThumb = Theme.CreateScrollArea(instInset, 24)
+    isf:SetPoint("TOPLEFT", 6, -6)
+    isf:SetPoint("BOTTOMRIGHT", -22, 6)
+    icontent:SetWidth(354)
+    isb:SetPoint("TOPRIGHT", instInset, "TOPRIGHT", -4, -6)
+    isb:SetPoint("BOTTOMRIGHT", instInset, "BOTTOMRIGHT", -4, 6)
+    m.instSf, m.instContent, m.instSetScroll, m.instUpdateThumb = isf, icontent, isetScroll, iupdateThumb
+
+    m.instHeaderPool = Theme.Pool(function()
+        local fs = Theme.Font(icontent, "GameFontNormalSmall", C.TEXT_MUTED)
+        fs:SetJustifyH("LEFT")
+        return fs
+    end)
+    m.instBtnPool = Theme.Pool(function() return Theme.Chip(icontent, "", 350, 22, nil, "LEFT") end)
+
+    local titleBox = CreateFrame("EditBox", nil, m, "InputBoxTemplate")
+    titleBox:SetSize(376, 26)
+    titleBox:SetPoint("TOPLEFT", 24, -92)
+    titleBox:SetAutoFocus(false)
+    titleBox:SetMaxLetters(ns.MAX_TITLE_LEN)
+    titleBox:SetScript("OnEscapePressed", function(sb) sb:ClearFocus() end)
+    titleBox:SetScript("OnEnterPressed", function(sb) sb:ClearFocus() end)
+    titleBox:SetScript("OnTextChanged", function() Theme.ClearDialogError(m) end)
+    titleBox:Hide()
+    m.titleBox = titleBox
+
+    local titleHint = Theme.Font(m, "GameFontDisableSmall")
+    titleHint:SetPoint("TOPLEFT", titleBox, "BOTTOMLEFT", -4, -4)
+    titleHint:SetText(L.EVENT_TITLE_HINT)
+    titleHint:Hide()
+    m.titleHint = titleHint
+
+    -- Date & time steppers (mouse wheel over a value steps it)
+    -- Keep the date/time and note fields together when the custom title replaces the list.
+    local fields = CreateFrame("Frame", nil, m)
+    fields:SetPoint("BOTTOMLEFT", 0, 84)
+    fields:SetPoint("BOTTOMRIGHT", 0, 84)
+    fields:SetHeight(142)
+    local pickerY = 0
+    local function Row(label, y)
+        local lbl = Theme.Font(fields, "GameFontNormal", C.GOLD)
+        lbl:SetPoint("TOPLEFT", 18, y)
+        lbl:SetText(label)
+    end
+
+    Row(L.EVENT_DATE, pickerY)
+    m.dateStep = Theme.Stepper(fields, 190, function()
+        local prevDay = Theme.AddDays(m.dayTs, -1)
+        if prevDay >= Theme.DayStart(Theme.Now()) then
+            m.dayTs = prevDay
+            EventsUI:RefreshModalPickers()
+        end
+    end, function()
+        local nextDay = Theme.AddDays(m.dayTs, 1)
+        if nextDay <= Theme.DayStart(Theme.Now() + ns.MAX_AHEAD) then
+            m.dayTs = nextDay
+            EventsUI:RefreshModalPickers()
+        end
+    end)
+    m.dateStep:SetPoint("TOPLEFT", 110, pickerY + 3)
+
+    Row(L.EVENT_START, pickerY - 32)
+    -- Start stays inside the picked day (0:00-23:45, no wrap) and drags the end along (same duration)
+    local function ShiftStart(delta)
+        local newStart = m.startMin + delta
+        if newStart < 0 or newStart > 1425 then return end
+        m.startMin = newStart
+        m.endMin = m.endMin + delta
+        EventsUI:RefreshModalPickers()
+    end
+    m.startStep = Theme.Stepper(fields, 90, function() ShiftStart(-15) end, function() ShiftStart(15) end)
+    m.startStep:SetPoint("TOPLEFT", 110, pickerY - 29)
+
+    Row(L.EVENT_END, pickerY - 64)
+    m.endStep = Theme.Stepper(fields, 90, function()
+        if m.endMin - 15 > m.startMin then
+            m.endMin = m.endMin - 15
+            EventsUI:RefreshModalPickers()
+        end
+    end, function()
+        if m.endMin + 15 <= m.startMin + 12 * 60 then
+            m.endMin = m.endMin + 15
+            EventsUI:RefreshModalPickers()
+        end
+    end)
+    m.endStep:SetPoint("TOPLEFT", 110, pickerY - 61)
+
+    local noteLbl = Theme.Font(fields, "GameFontNormalSmall", C.TEXT_MUTED)
+    noteLbl:SetPoint("TOPLEFT", 18, pickerY - 98)
+    noteLbl:SetText(L.EVENT_NOTE)
+
+    local noteBox = CreateFrame("EditBox", nil, fields, "InputBoxTemplate")
+    noteBox:SetSize(376, 26)
+    noteBox:SetPoint("TOPLEFT", 24, pickerY - 116)
+    noteBox:SetAutoFocus(false)
+    noteBox:SetMaxLetters(ns.MAX_NOTE_LEN)
+    noteBox:SetScript("OnEscapePressed", function(sb) sb:ClearFocus() end)
+    noteBox:SetScript("OnEnterPressed", function(sb) sb:ClearFocus() end)
+    m.noteBox = noteBox
+
+    m.delBtn = CreateFrame("Button", nil, m, "UIPanelButtonTemplate")
+    m.delBtn:SetSize(96, 24)
+    m.delBtn:SetPoint("BOTTOMLEFT", 18, 16)
+    m.delBtn:SetText(L.DELETE)
+    m.delBtn:SetScript("OnClick", function()
+        EventsUI:ConfirmDelete(m.editEvent, function() m:Hide() end)
+    end)
+
+    m.saveBtn = CreateFrame("Button", nil, m, "UIPanelButtonTemplate")
+    m.saveBtn:SetSize(96, 24)
+    m.saveBtn:SetPoint("BOTTOMRIGHT", -18, 16)
+    m.saveBtn:SetText(L.SAVE)
+    m.saveBtn:SetScript("OnClick", function() EventsUI:SubmitModal() end)
+
+    m.cancelBtn = CreateFrame("Button", nil, m, "UIPanelButtonTemplate")
+    m.cancelBtn:SetSize(84, 24)
+    m.cancelBtn:SetPoint("RIGHT", m.saveBtn, "LEFT", -6, 0)
+    m.cancelBtn:SetText(L.CANCEL)
+    m.cancelBtn:SetScript("OnClick", function() m:Hide() end)
+
+    self.modal = m
+end
+
+function EventsUI:RefreshModalMode()
+    local m = self.modal
+    if not m then return end
+    for _, b in ipairs(m.modeBtns) do
+        Theme.SetChipActive(b, b.key == m.mode)
+    end
+
+    if m.mode == "custom" then
+        m:SetHeight(380)
+        m.instInset:Hide()
+        m.titleBox:Show()
+        m.titleHint:Show()
+        return
+    end
+
+    m:SetHeight(524)
+    m.titleBox:Hide()
+    m.titleHint:Hide()
+    m.instInset:Show()
+
+    Theme.ReleaseAll(m.instHeaderPool)
+    Theme.ReleaseAll(m.instBtnPool)
+
+    local list = ns.Instances:GetByType(m.mode)
+    local curInst = ns.Instances:Get(m.selectedInstId)
+    if not curInst or curInst.type ~= m.mode then
+        m.selectedInstId = list[1] and list[1].id or ""
+    end
+
+    local y = 4
+    local upcomingShown = false
+    for _, inst in ipairs(list) do
+        if m.mode == "raid" and inst.upcoming and not upcomingShown then
+            upcomingShown = true
+            y = y + 4
+            local hdr = Theme.Acquire(m.instHeaderPool)
+            hdr:ClearAllPoints()
+            hdr:SetPoint("TOPLEFT", m.instContent, "TOPLEFT", 6, -y)
+            hdr:SetText("— " .. L.UPCOMING .. " —")
+            y = y + 18
+        end
+
+        local b = Theme.Acquire(m.instBtnPool)
+        b:ClearAllPoints()
+        b:SetPoint("TOPLEFT", m.instContent, "TOPLEFT", 2, -y)
+        local name = ns.Instances:GetName(inst.id)
+        local meta = m.mode == "dungeon"
+            and string.format(" (%s)", ns.Instances:GetLevelText(inst))
+            or string.format(" (%s)", string.format(L.PLAYERS_SHORT, inst.size))
+        local badge = inst.forever and (" " .. Theme.Color("CYAN", "[" .. L.FOREVER_TAG .. "]")) or ""
+        local isSelected = (inst.id == m.selectedInstId)
+        local mark = isSelected and (Theme.Icon(Theme.ICON.CHECK, 14) .. " ") or ""
+        b.txt:SetText(mark .. Theme.Color(inst.upcoming and "DIM" or "WHITE", name) .. Theme.Color("MUTED", meta) .. badge)
+        Theme.SetChipActive(b, isSelected, C.BORDER_GOLD, C.SELECTED_BG)
+        if not isSelected then b.txt:SetTextColor(1, 1, 1) end
+
+        b:SetScript("OnClick", function()
+            m.selectedInstId = inst.id
+            Theme.ClearDialogError(m)
+            EventsUI:RefreshModalMode()
+        end)
+        y = y + 24
+    end
+
+    m.instContent:SetHeight(math.max(10, y))
+    m.instUpdateThumb()
+end
+
+function EventsUI:RefreshModalPickers()
+    local m = self.modal
+    if not m then return end
+    m.dateStep.val:SetText(Theme.LongDateYear(m.dayTs))
+    m.startStep.val:SetText(Theme.FormatMinutes(m.startMin))
+    m.endStep.val:SetText(Theme.FormatMinutes(m.endMin))
+    local now = Theme.Now()
+    m.dateStep.prev:SetEnabled(m.dayTs > Theme.DayStart(now))
+    m.dateStep.next:SetEnabled(m.dayTs < Theme.DayStart(now + ns.MAX_AHEAD))
+    m.startStep.prev:SetEnabled(m.startMin >= 15)
+    m.startStep.next:SetEnabled(m.startMin + 15 <= 1425)
+    m.endStep.prev:SetEnabled(m.endMin - 15 > m.startMin)
+    m.endStep.next:SetEnabled(m.endMin + 15 <= m.startMin + 12 * 60)
+    Theme.ClearDialogError(m)
+end
+
+function EventsUI:OpenCreateModal(prefillStart, prefillEnd)
+    if not self.modal then self:CreateModal() end
+    local m = self.modal
+    m.editEvent = nil
+    Theme.SetDialogTitle(m, L.CREATE_EVENT)
+    m.delBtn:Hide()
+
+    local now = Theme.Now()
+    if prefillStart and prefillEnd and prefillEnd > prefillStart then
+        local d0 = Theme.DayStart(prefillStart)
+        m.dayTs = d0
+        m.startMin = math.min(1425, math.floor(ns.MinuteOfDay(prefillStart, d0) / 15 + 0.5) * 15)
+        m.endMin = math.max(m.startMin + 30, math.floor(ns.MinuteOfDay(prefillEnd, d0) / 15 + 0.5) * 15)
+    else
+        m.dayTs = self.ui.selectedDay or Theme.DayStart(now)
+        if m.dayTs < Theme.DayStart(now) then m.dayTs = Theme.DayStart(now) end
+        m.startMin = 20 * 60 + 30
+        m.endMin = 23 * 60
+        if ns.WallClock(m.dayTs, m.startMin) <= now then
+            local nextSlot = math.ceil((now + 900) / 900) * 900
+            m.dayTs = Theme.DayStart(nextSlot)
+            m.startMin = math.min(1425, ns.MinuteOfDay(nextSlot, m.dayTs))
+            m.endMin = m.startMin + 150
+        end
+    end
+
+    m.mode = "raid"
+    m.selectedInstId = "bd"
+    m.titleBox:SetText("")
+    m.noteBox:SetText("")
+    self:RefreshModalMode()
+    self:RefreshModalPickers()
+    m:Show()
+end
+
+function EventsUI:OpenEditModal(ev)
+    if not ev or ev.author ~= ns.me then
+        self.ui:Notify(L.EVENT_NOT_AUTHOR, "error")
+        return
+    end
+    if not self.modal then self:CreateModal() end
+    local m = self.modal
+    m.editEvent = ev
+    Theme.SetDialogTitle(m, L.EDIT_EVENT)
+    m.delBtn:Show()
+
+    local d0 = Theme.DayStart(ev.startTs)
+    m.dayTs = d0
+    m.startMin = math.min(1425, math.floor(ns.MinuteOfDay(ev.startTs, d0) / 15 + 0.5) * 15)
+    m.endMin = math.max(m.startMin + 15, math.floor(ns.MinuteOfDay(ev.endTs, d0) / 15 + 0.5) * 15)
+
+    local inst = ns.Instances:Get(ev.instanceId)
+    if inst then
+        m.mode = inst.type
+        m.selectedInstId = inst.id
+        m.titleBox:SetText("")
+    else
+        m.mode = "custom"
+        m.selectedInstId = ""
+        m.titleBox:SetText(ev.title or "")
+    end
+    m.noteBox:SetText(ev.note or "")
+    self:RefreshModalMode()
+    self:RefreshModalPickers()
+    m:Show()
+end
+
+function EventsUI:SubmitModal()
+    local m = self.modal
+    if not m then return end
+    local startTs = ns.WallClock(m.dayTs, m.startMin)
+    local endTs = ns.WallClock(m.dayTs, m.endMin)
+    local title = m.mode == "custom" and ns.SanitizeText(m.titleBox:GetText() or "", ns.MAX_TITLE_LEN) or ""
+    local now = Theme.Now()
+
+    -- Inline validation (same rules as Core, shown in the dialog instead of chat)
+    if m.mode == "custom" and title == "" then
+        Theme.DialogError(m, L.EVENT_NO_TITLE)
+        return
+    end
+    if endTs <= now then
+        Theme.DialogError(m, L.PAST)
+        return
+    end
+    if startTs > now + ns.MAX_AHEAD then
+        Theme.DialogError(m, L.TOO_FAR)
+        return
+    end
+
+    local opts = {
+        instanceId = m.mode == "custom" and "" or m.selectedInstId,
+        title = title,
+        startTs = startTs,
+        endTs = endTs,
+        note = m.noteBox:GetText() or "",
+    }
+
+    local res
+    if m.editEvent then
+        res = ns:UpdateEvent(m.editEvent.id, opts)
+    else
+        res = ns:AddEvent(opts)
+    end
+    if res then
+        self.selectedEventId = res.id
+        m:Hide()
+        self.ui:Notify(L.EVENT_SAVED, "success")
+        self.ui:Refresh()
+    end
+end

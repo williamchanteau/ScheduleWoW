@@ -1,0 +1,102 @@
+<p align="center"><img src="docs/logo.png" width="128" alt="ScheduleWoW logo"></p>
+
+# ScheduleWoW
+
+**Guild availability planner and event check-in for World of Warcraft: Forever.**
+
+Everyone in the guild paints the hours they can play on a shared week grid, so you can see at a glance when a full group is online. Organizers post dungeons, raids or custom events, members check in with their role, and the organizer invites everyone in one click. Everything syncs between guildmates through the addon channel: no website, no Discord bot, no account.
+
+![Availability tab](docs/screenshots/availability.png)
+
+> **Try it solo:** type `/sw demo` to fill the planner with a sample guild (fake guildmates, events and check-ins). Nothing is saved or sent to your guild; type `/sw demo` again or `/reload` to go back.
+
+## Features
+
+**Availability**
+- Week grid (Monday to Sunday) with 15-minute precision. Drag on the grid to add a slot; drag a slot to move it (even to another day) or its edges to resize it.
+- Each slot carries your roles (Tank / Heal / DPS), what you want to do (leveling, dungeons, raids), optional specific instances and a short note.
+- Guild availability: columns are softly shaded where guildmates are available, and a green outline marks the times when a full group (tank, healer, 3 DPS) can be formed. Hover for who is there and in which roles; each day header shows how many players are available.
+- Click a shaded area to filter the side list to that time; invite or whisper players straight from the list.
+- Undo after deleting a slot; adjacent slots with the same settings merge automatically.
+
+**Events**
+- Create dungeon, raid or custom events from a button or by dragging on the grid; guild availability is shown in the background to pick a good time.
+- Built-in instance list (Forever dungeons and raids plus the classic ones), in English and French.
+- Check-in as Present / Maybe / Absent with your role(s); live role counts and a fill bar for raids.
+- Right-click an event card for quick check-in; organizers can edit or delete their events.
+- "Invite all present": invites every checked-in player, converting to a raid when needed.
+
+**Sync & quality of life**
+- Peer-to-peer sync over the guild addon channel; members who were offline catch up from whoever is online (relay trust configurable).
+- Rate-limited, combat-safe sending; past slots and events are cleaned up automatically.
+- Minimap button and a "Planner" button on the Group Finder and Guild windows.
+- English and French, 24h or 12h clock (follows your game setting), optional animations, Esc closes dialogs in order.
+
+## Screenshots
+
+| Availability | Events & check-in |
+| --- | --- |
+| ![Availability](docs/screenshots/availability.png) | ![Events](docs/screenshots/events.png) |
+| **Slot editor** | **Create an event** |
+| ![Slot editor](docs/screenshots/editor.png) | ![Create event](docs/screenshots/create-event.png) |
+
+## Installation
+
+1. Download `ScheduleWoW-x.y.z.zip` from the [Releases](../../releases) page (not the green "Code" button).
+2. Extract it into `World of Warcraft\_forever_\Interface\AddOns\`. You should end up with `...\AddOns\ScheduleWoW\ScheduleWoW.toc`.
+3. Restart the game (or `/reload`) and make sure ScheduleWoW is enabled in the AddOns list on the character screen.
+
+Your guildmates need the addon too: sync only happens between players who have it installed.
+
+## Usage
+
+| Command | Effect |
+| --- | --- |
+| `/sw` or `/schedulewow` | Open / close the planner |
+| `/sw demo` | Toggle demo mode (sample guild, nothing saved or sent) |
+| `/sw sync` | Force a sync with the guild |
+| `/sw relay` | Show the relay trust setting and guild ranks |
+| `/sw relay guild` \| `rank <N>` \| `none` | Accept relayed data from any member, ranks 1..N only, or nobody |
+
+The gear button in the bottom-right corner of the window opens the same relay settings and the animations toggle.
+
+**Relay trust, in short:** data you receive directly from its author is always accepted. "Relay" means a guildmate forwarding someone else's slots or events (useful when the author is offline). By default any guild member can relay; restrict it to officers with `/sw relay rank 2`, for example.
+
+## Compatibility
+
+- **World of Warcraft: Forever** (Interface `16001`).
+- Data is saved account-wide in the `ScheduleWoWDB` saved variable, kept separate for each guild.
+- Addon messages stay under the 255-byte limit and are throttled, so the addon is safe to use in large guilds.
+
+## Development
+
+The addon is plain Lua with no external libraries. An out-of-game test suite simulates several clients exchanging real addon messages (sync, merge, permissions, packet size limits, UI smoke tests):
+
+```sh
+lua tests/test_sync.lua   # Lua 5.1, LuaJIT or Lua 5.3/5.4
+```
+
+Things that need the real game client (rendering, mouse, Blizzard menus) are listed in [`tests/INGAME_CHECKLIST.md`](tests/INGAME_CHECKLIST.md).
+
+Bug reports and suggestions are welcome in [Issues](../../issues). For a Lua error, please run `/console scriptErrors 1` and paste the full error text.
+
+## License
+
+[MIT](LICENSE)
+
+---
+
+## En français
+
+**ScheduleWoW** est un planning de disponibilités et d'événements de guilde pour **World of Warcraft: Forever**.
+
+- Chacun indique ses créneaux sur une grille de la semaine (glisser pour créer, déplacer, redimensionner), avec ses rôles, ce qu'il veut faire (XP, donjons, raids) et une note.
+- Un léger fond montre quand les membres de la guilde sont dispos, et un cadre vert signale les moments où un groupe complet (tank, heal, 3 DPS) est possible ; un clic filtre la liste et permet d'inviter ou d'envoyer un MP.
+- Les organisateurs créent des événements (donjons, raids ou personnalisés) ; les membres font leur check-in (Présent / Peut-être / Absent) avec leur rôle, et l'organisateur invite tous les présents en un clic (passage en raid automatique).
+- Tout se synchronise entre membres de la guilde via le canal d'addon : pas de site, pas de bot.
+
+**Installation :** télécharge le zip dans [Releases](../../releases), extrais-le dans `World of Warcraft\_forever_\Interface\AddOns\` (tu dois avoir `AddOns\ScheduleWoW\ScheduleWoW.toc`), puis relance le jeu. Tes coéquipiers doivent aussi avoir l'addon.
+
+**Commandes :** `/sw` ouvre le planning, `/sw demo` affiche une guilde fictive pour tester seul (rien n'est sauvegardé ni envoyé), `/sw sync` force la synchro, `/sw relay` règle la confiance accordée aux relais.
+
+L'addon est entièrement traduit en français et suit la langue de ton client.

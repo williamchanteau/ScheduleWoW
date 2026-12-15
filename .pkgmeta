@@ -1,0 +1,13 @@
+package-as: ScheduleWoW
+
+ignore:
+  - tests
+  - docs
+  - tools
+  - README.md
+  - CHANGELOG.md
+  - "*.zip"
+
+manual-changelog:
+  filename: CHANGELOG.md
+  markup-type: markdown

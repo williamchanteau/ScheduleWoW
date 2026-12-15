@@ -1,0 +1,19 @@
+# Build output (release zips are attached to GitHub Releases, not committed)
+dist/
+*.zip
+.release/
+
+# Local tooling / agent notes
+.claude/
+HANDOFF.md
+
+# Windows download metadata (WSL)
+*:Zone.Identifier
+
+# Editor / OS junk
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+.vscode/
+.idea/

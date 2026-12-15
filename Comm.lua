@@ -1,0 +1,797 @@
+-- ScheduleWoW v0.2: Conflict-free P2P Guild Synchronization
+--
+-- Wire protocol v2 (prefix "SchedWoW", every emitted frame strictly <= 250 bytes):
+--   Direct broadcasts (authoritative: sender MUST match owner):
+--     2L~slot~slot...      Personal availability slots
+--     2V~event~event...    Guild events
+--     2C~rsvp~rsvp...      Event check-ins (RSVPs)
+--   Sync relays (WHISPER only from guild members during active sync reconciliation):
+--     2l~slot~slot...      Relayed availability slots
+--     2v~event~event...    Relayed guild events
+--     2c~rsvp~rsvp...      Relayed event check-ins
+--   Summary & reconciliation:
+--     2S~owner=sRev.sCnt:eRev.eCnt:rRev.rCnt~...
+--     2E                   End of summary
+--   Multi-part chunking (automatically splits any logical frame > 250 bytes):
+--     2P~msgId~idx~total~slice
+local _, ns = ...
+
+local Comm = {}
+ns.Comm = Comm
+
+local MAX_MSG = 250       -- Hard limit below WoW's 255-byte addon message cap
+local MAX_TOKENS = 6      -- Short burst capacity, then 1 message / second
+local MAX_TRIES = 5
+local SYNC_WINDOW = 60    -- Seconds a client accepts sync relay whispers after requesting sync
+local CHUNK_TTL = 45      -- Seconds before incomplete multi-part buffers expire
+-- Abuse limits (the protocol is public): bounded memory and bounded replies per peer.
+local MAX_QUEUE_WHISPER = 400   -- Outbound frames above which sync replies (whispers) are dropped
+local MAX_CHUNK_BUFFERS = 64    -- Open multi-part buffers, all senders
+local MAX_CHUNK_PER_SENDER = 6  -- Open multi-part buffers per sender
+local SUMMARY_TTL = 60          -- Seconds a summary may stay open without its "2E" end frame
+local MAX_SUMMARY_OWNERS = 500  -- Owners accepted in one peer summary
+local RECONCILE_COOLDOWN = 15   -- Seconds between two reconciliations for the same peer + channel
+
+local queue = {}
+local tokens = MAX_TOKENS
+local lastRefill = GetTime and GetTime() or 0
+local msgSeq = 0
+local partialSummary = {}   -- key -> { ts, n, sum }
+local chunkBuffers = {}
+local lastReconcile = {}    -- key -> GetTime() of the last reconciliation
+local pendingReconcile = {} -- key -> { theirs } deferred to the end of the cooldown
+local globalSyncUntil = -1
+local peerSyncUntil = {}
+
+---------------------------------------------------------------------------
+-- Compact Base36 & Escaping Helpers
+---------------------------------------------------------------------------
+local B36 = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+local function ToB36(n)
+    n = math.floor(tonumber(n) or 0)
+    if n <= 0 then return "0" end
+    local out = {}
+    while n > 0 do
+        local rem = n % 36
+        out[#out + 1] = B36:sub(rem + 1, rem + 1)
+        n = math.floor(n / 36)
+    end
+    local rev = {}
+    for i = #out, 1, -1 do rev[#rev + 1] = out[i] end
+    return table.concat(rev)
+end
+
+local function FromB36(s)
+    if type(s) ~= "string" or s == "" then return nil end
+    return tonumber(s, 36)
+end
+
+local function Esc(s)
+    if not s or s == "" then return "" end
+    return (s:gsub("%%", "%%25"):gsub("~", "%%7E"):gsub("%^", "%%5E"))
+end
+
+local function Unesc(s)
+    if not s or s == "" then return "" end
+    return (s:gsub("%%5E", "^"):gsub("%%7E", "~"):gsub("%%25", "%%"))
+end
+
+-- Compact 2-character class codes (passthrough for unknown tokens)
+local CLASS_TO_CODE = {
+    WARRIOR = "WA", PALADIN = "PA", HUNTER = "HU", ROGUE = "RO",
+    PRIEST = "PR", DEATHKNIGHT = "DK", SHAMAN = "SH", MAGE = "MA",
+    WARLOCK = "WL", MONK = "MO", DRUID = "DR", DEMONHUNTER = "DH", EVOKER = "EV",
+}
+local CODE_TO_CLASS = {}
+for k, v in pairs(CLASS_TO_CODE) do CODE_TO_CLASS[v] = k end
+
+local function EncodeClass(tok)
+    if not tok or tok == "" then return "" end
+    local u = tok:upper()
+    return CLASS_TO_CODE[u] or u
+end
+
+local function DecodeClass(code)
+    if not code or code == "" then return "" end
+    return CODE_TO_CLASS[code] or code:upper()
+end
+
+local STATUS_TO_CODE = { yes = "y", maybe = "m", no = "n" }
+local CODE_TO_STATUS = { y = "yes", m = "maybe", n = "no" }
+
+-- Safe split keeping empty trailing/interior fields (unlike gmatch)
+local function SplitFields(str, sep)
+    local res = {}
+    local start = 1
+    while true do
+        local pos = str:find(sep, start, true)
+        if not pos then
+            res[#res + 1] = str:sub(start)
+            break
+        end
+        res[#res + 1] = str:sub(start, pos - 1)
+        start = pos + 1
+    end
+    return res
+end
+
+---------------------------------------------------------------------------
+-- Record Codecs (Slots, Events, RSVPs)
+---------------------------------------------------------------------------
+local function EncodeSlot(r)
+    local _, cid = ns.ParseOwnedId(r.id)
+    if not cid then return nil end
+    local dur = math.max(1, (r.endTs or 0) - (r.startTs or 0))
+    local instStr = table.concat(r.instances or {}, ",")
+    local updDelta = math.max(0, (r.updatedAt or r.rev) - r.rev)
+    return table.concat({
+        r.author,
+        ToB36(cid),
+        ToB36(r.rev),
+        EncodeClass(r.class),
+        tostring(r.level or 0),
+        ToB36(r.startTs),
+        ToB36(dur),
+        tostring(r.roles or 0),
+        tostring(r.cats or 0),
+        instStr,
+        Esc(r.customText or ""),
+        r.deleted and "1" or "0",
+        ToB36(updDelta),
+    }, "^")
+end
+
+local function DecodeSlot(str)
+    local f = SplitFields(str, "^")
+    if #f < 13 then return nil end
+    local author = f[1]
+    local cid = FromB36(f[2])
+    local rev = FromB36(f[3])
+    local classToken = DecodeClass(f[4])
+    local level = tonumber(f[5])
+    local startTs = FromB36(f[6])
+    local dur = FromB36(f[7])
+    local roles = tonumber(f[8])
+    local cats = tonumber(f[9])
+    local instStr = f[10]
+    local customText = Unesc(f[11])
+    local deleted = (f[12] == "1")
+    local updDelta = FromB36(f[13]) or 0
+    if not (author and author ~= "" and cid and rev and level and startTs and dur and roles and cats) then
+        return nil
+    end
+    local instances = {}
+    if instStr and instStr ~= "" then
+        for id in instStr:gmatch("[^,]+") do
+            instances[#instances + 1] = id
+        end
+    end
+    return {
+        id = author .. "@" .. cid,
+        author = author,
+        class = classToken,
+        level = level,
+        startTs = startTs,
+        endTs = startTs + dur,
+        roles = roles,
+        cats = cats,
+        instances = instances,
+        customText = customText,
+        rev = rev,
+        deleted = deleted,
+        updatedAt = rev + updDelta,
+    }
+end
+
+local function EncodeEvent(ev)
+    local _, eid = ns.ParseOwnedId(ev.id)
+    if not eid then return nil end
+    local dur = math.max(1, (ev.endTs or 0) - (ev.startTs or 0))
+    local updDelta = math.max(0, (ev.updatedAt or ev.rev) - ev.rev)
+    return table.concat({
+        ev.author,
+        ToB36(eid),
+        ToB36(ev.rev),
+        EncodeClass(ev.class),
+        tostring(ev.level or 0),
+        ev.instanceId or "",
+        Esc(ev.title or ""),
+        ToB36(ev.startTs),
+        ToB36(dur),
+        Esc(ev.note or ""),
+        ev.deleted and "1" or "0",
+        ToB36(updDelta),
+    }, "^")
+end
+
+local function DecodeEvent(str)
+    local f = SplitFields(str, "^")
+    if #f < 12 then return nil end
+    local author = f[1]
+    local eid = FromB36(f[2])
+    local rev = FromB36(f[3])
+    local classToken = DecodeClass(f[4])
+    local level = tonumber(f[5])
+    local instanceId = f[6]
+    local title = Unesc(f[7])
+    local startTs = FromB36(f[8])
+    local dur = FromB36(f[9])
+    local note = Unesc(f[10])
+    local deleted = (f[11] == "1")
+    local updDelta = FromB36(f[12]) or 0
+    if not (author and author ~= "" and eid and rev and level and startTs and dur) then
+        return nil
+    end
+    return {
+        id = author .. "@" .. eid,
+        author = author,
+        class = classToken,
+        level = level,
+        instanceId = instanceId,
+        title = title,
+        startTs = startTs,
+        endTs = startTs + dur,
+        note = note,
+        rev = rev,
+        deleted = deleted,
+        updatedAt = rev + updDelta,
+    }
+end
+
+local function EncodeRSVP(rv)
+    local evAuthor, eid = ns.ParseOwnedId(rv.eventId)
+    if not evAuthor or not eid then return nil end
+    local sCode = STATUS_TO_CODE[rv.status]
+    if not sCode then return nil end
+    local updDelta = math.max(0, (rv.updatedAt or rv.rev) - rv.rev)
+    return table.concat({
+        evAuthor,
+        ToB36(eid),
+        rv.player,
+        ToB36(rv.rev),
+        EncodeClass(rv.class),
+        tostring(rv.level or 0),
+        sCode,
+        tostring(rv.roles or 0),
+        rv.deleted and "1" or "0",
+        ToB36(updDelta),
+    }, "^")
+end
+
+local function DecodeRSVP(str)
+    local f = SplitFields(str, "^")
+    if #f < 10 then return nil end
+    local evAuthor = f[1]
+    local eid = FromB36(f[2])
+    local player = f[3]
+    local rev = FromB36(f[4])
+    local classToken = DecodeClass(f[5])
+    local level = tonumber(f[6])
+    local status = CODE_TO_STATUS[f[7]]
+    local roles = tonumber(f[8])
+    local deleted = (f[9] == "1")
+    local updDelta = FromB36(f[10]) or 0
+    if not (evAuthor and evAuthor ~= "" and eid and player and player ~= "" and rev and level and status and roles) then
+        return nil
+    end
+    local eventId = evAuthor .. "@" .. eid
+    return {
+        id = eventId .. "|" .. player,
+        eventId = eventId,
+        player = player,
+        class = classToken,
+        level = level,
+        status = status,
+        roles = roles,
+        rev = rev,
+        deleted = deleted,
+        updatedAt = rev + updDelta,
+    }
+end
+
+---------------------------------------------------------------------------
+-- Outbound Queue (rate-limited, combat-safe, strict <= 250 bytes per frame)
+---------------------------------------------------------------------------
+local function EnqueueRaw(msg, channel, target)
+    if ns.demoStore then return end -- /sw demo: sample data never leaves this client
+    -- Sync replies are best effort: under flood, drop them rather than grow the queue forever.
+    if channel == "WHISPER" and #queue >= MAX_QUEUE_WHISPER then return end
+    if #msg > MAX_MSG then
+        -- Split oversized logical frame into multi-part 2P chunks guaranteed <= 250 bytes.
+        msgSeq = msgSeq + 1
+        local idStr = ToB36(msgSeq)
+        -- Reserve space for worst-case header: "2P~<id>~99~99~"
+        local chunkMax = MAX_MSG - (#idStr + 12)
+        if chunkMax < 40 then chunkMax = 40 end
+        local total = math.ceil(#msg / chunkMax)
+        for idx = 1, total do
+            local slice = msg:sub((idx - 1) * chunkMax + 1, idx * chunkMax)
+            local frame = string.format("2P~%s~%d~%d~%s", idStr, idx, total, slice)
+            queue[#queue + 1] = { msg = frame, channel = channel, target = target, tries = 0 }
+        end
+    else
+        queue[#queue + 1] = { msg = msg, channel = channel, target = target, tries = 0 }
+    end
+end
+
+function Comm:Pump()
+    local now = GetTime()
+    tokens = math.min(MAX_TOKENS, tokens + (now - lastRefill))
+    lastRefill = now
+    if #queue == 0 or tokens < 1 or (InCombatLockdown and InCombatLockdown()) then return end
+
+    local item = queue[1]
+    if item.channel == "GUILD" and not (IsInGuild and IsInGuild()) then
+        table.remove(queue, 1)
+        return
+    end
+    local result = C_ChatInfo.SendAddonMessage(ns.PREFIX, item.msg, item.channel, item.target)
+    local ok = result == nil or result == true or result == 0
+        or (Enum and Enum.SendAddonMessageResult and result == Enum.SendAddonMessageResult.Success)
+    if ok then
+        table.remove(queue, 1)
+        tokens = tokens - 1
+    else
+        item.tries = item.tries + 1
+        tokens = 0
+        if item.tries >= MAX_TRIES then
+            table.remove(queue, 1)
+        end
+    end
+end
+
+function Comm:QueueSize()
+    return #queue
+end
+
+if C_Timer and C_Timer.NewTicker then
+    C_Timer.NewTicker(0.2, function() Comm:Pump() end)
+end
+
+---------------------------------------------------------------------------
+-- Sending Batched Records & Summaries
+---------------------------------------------------------------------------
+local function SendBatch(header, encodeFn, list, channel, target)
+    if not list or #list == 0 then return end
+    local buf = header
+    for _, rec in ipairs(list) do
+        local enc = encodeFn(rec)
+        if enc then
+            if #header + 1 + #enc > MAX_MSG then
+                -- Flush current buffer first, then send oversized single record (auto-chunked by EnqueueRaw).
+                if buf ~= header then
+                    EnqueueRaw(buf, channel, target)
+                    buf = header
+                end
+                EnqueueRaw(header .. "~" .. enc, channel, target)
+            else
+                if #buf + 1 + #enc > MAX_MSG and buf ~= header then
+                    EnqueueRaw(buf, channel, target)
+                    buf = header
+                end
+                buf = buf .. "~" .. enc
+            end
+        end
+    end
+    if buf ~= header then
+        EnqueueRaw(buf, channel, target)
+    end
+end
+
+function Comm:BroadcastSlots(list)
+    if IsInGuild and IsInGuild() then
+        SendBatch("2L", EncodeSlot, list, "GUILD")
+    end
+end
+
+function Comm:BroadcastEvents(list)
+    if IsInGuild and IsInGuild() then
+        SendBatch("2V", EncodeEvent, list, "GUILD")
+    end
+end
+
+function Comm:BroadcastRSVPs(list)
+    if IsInGuild and IsInGuild() then
+        SendBatch("2C", EncodeRSVP, list, "GUILD")
+    end
+end
+
+-- Per-owner summary across all 3 collections:
+-- entry = { sRev, sCnt, eRev, eCnt, rRev, rCnt }
+local function EnsureSummaryEntry(sum, owner)
+    local e = sum[owner]
+    if not e then
+        e = { sRev = 0, sCnt = 0, eRev = 0, eCnt = 0, rRev = 0, rCnt = 0 }
+        sum[owner] = e
+    end
+    return e
+end
+
+local function BuildSummary()
+    local sum = {}
+    local store = ns:GuildStore()
+    if not store then return sum end
+
+    for _, r in pairs(store.slots) do
+        local e = EnsureSummaryEntry(sum, r.author)
+        e.sCnt = e.sCnt + 1
+        if r.rev > e.sRev then e.sRev = r.rev end
+    end
+    for _, ev in pairs(store.events) do
+        local e = EnsureSummaryEntry(sum, ev.author)
+        e.eCnt = e.eCnt + 1
+        if ev.rev > e.eRev then e.eRev = ev.rev end
+    end
+    for _, rv in pairs(store.rsvps) do
+        local e = EnsureSummaryEntry(sum, rv.player)
+        e.rCnt = e.rCnt + 1
+        if rv.rev > e.rRev then e.rRev = rv.rev end
+    end
+    return sum
+end
+
+function Comm:SendSummary(channel, target)
+    local now = GetTime()
+    if channel == "GUILD" then
+        globalSyncUntil = now + SYNC_WINDOW
+    elseif channel == "WHISPER" and target then
+        peerSyncUntil[target] = now + SYNC_WINDOW
+    end
+
+    local buf = "2S"
+    for owner, e in pairs(BuildSummary()) do
+        local enc = string.format("%s=%s.%d:%s.%d:%s.%d",
+            owner,
+            ToB36(e.sRev), e.sCnt,
+            ToB36(e.eRev), e.eCnt,
+            ToB36(e.rRev), e.rCnt)
+        if #buf + 1 + #enc > MAX_MSG and buf ~= "2S" then
+            EnqueueRaw(buf, channel, target)
+            buf = "2S"
+        end
+        buf = buf .. "~" .. enc
+    end
+    if buf ~= "2S" then
+        EnqueueRaw(buf, channel, target)
+    end
+    EnqueueRaw("2E", channel, target)
+end
+
+local lastHello = -1000
+function Comm:Hello(force)
+    if not (IsInGuild and IsInGuild()) or not ns.me then return end
+    if not ns:GuildKey() then
+        if C_Timer and C_Timer.After then
+            C_Timer.After(5, function() Comm:Hello(force) end)
+        end
+        return
+    end
+    local now = GetTime()
+    if not force and (now - lastHello) < 30 then return end
+    lastHello = now
+    self:SendSummary("GUILD")
+end
+
+---------------------------------------------------------------------------
+-- Reconciliation
+---------------------------------------------------------------------------
+local function SortByRev(a, b) return a.rev < b.rev end
+
+-- My own records that reached me through a third party are never re-sent (see ApplySlot).
+local function Sendable(rec, owner)
+    return not (rec.viaRelay and owner == ns.me)
+end
+
+function Comm:Reconcile(sender, theirs, fromGuild)
+    local store = ns:GuildStore()
+    if not store then return end
+
+    -- One reconciliation per peer and channel per cooldown: an empty summary asks for a full
+    -- dump, and repeated requests must not queue dump after dump. A request inside the cooldown
+    -- is deferred to its end (only the latest one is kept), so legitimate resyncs still happen.
+    local now = GetTime()
+    local rkey = sender .. "|" .. (fromGuild and "G" or "W")
+    local last = lastReconcile[rkey]
+    if last and now - last < RECONCILE_COOLDOWN then
+        local pend = pendingReconcile[rkey]
+        if pend then
+            pend.theirs = theirs
+            return
+        end
+        pendingReconcile[rkey] = { theirs = theirs }
+        if C_Timer and C_Timer.After then
+            C_Timer.After(RECONCILE_COOLDOWN - (now - last), function()
+                local p = pendingReconcile[rkey]
+                pendingReconcile[rkey] = nil
+                if p then
+                    lastReconcile[rkey] = nil
+                    Comm:Reconcile(sender, p.theirs, fromGuild)
+                end
+            end)
+        end
+        return
+    end
+    lastReconcile[rkey] = now
+    for k, t in pairs(lastReconcile) do
+        if now - t >= RECONCILE_COOLDOWN then lastReconcile[k] = nil end
+    end
+
+    local mine = BuildSummary()
+    local slotsToSend, eventsToSend, rsvpsToSend = {}, {}, {}
+
+    for _, r in pairs(store.slots) do
+        local t = theirs[r.author]
+        local m = mine[r.author]
+        local tRev = t and t.sRev or 0
+        local tCnt = t and t.sCnt or 0
+        if Sendable(r, r.author) and (r.rev > tRev or (m and tCnt < m.sCnt)) then
+            slotsToSend[#slotsToSend + 1] = r
+        end
+    end
+
+    for _, ev in pairs(store.events) do
+        local t = theirs[ev.author]
+        local m = mine[ev.author]
+        local tRev = t and t.eRev or 0
+        local tCnt = t and t.eCnt or 0
+        if Sendable(ev, ev.author) and (ev.rev > tRev or (m and tCnt < m.eCnt)) then
+            eventsToSend[#eventsToSend + 1] = ev
+        end
+    end
+
+    for _, rv in pairs(store.rsvps) do
+        local t = theirs[rv.player]
+        local m = mine[rv.player]
+        local tRev = t and t.rRev or 0
+        local tCnt = t and t.rCnt or 0
+        if Sendable(rv, rv.player) and (rv.rev > tRev or (m and tCnt < m.rCnt)) then
+            rsvpsToSend[#rsvpsToSend + 1] = rv
+        end
+    end
+
+    if #slotsToSend > 0 or #eventsToSend > 0 or #rsvpsToSend > 0 then
+        table.sort(slotsToSend, SortByRev)
+        table.sort(eventsToSend, SortByRev)
+        table.sort(rsvpsToSend, SortByRev)
+
+        local function Dispatch()
+            -- Order matters: send slots & events before RSVPs so events exist before check-ins.
+            SendBatch("2l", EncodeSlot, slotsToSend, "WHISPER", sender)
+            SendBatch("2v", EncodeEvent, eventsToSend, "WHISPER", sender)
+            SendBatch("2c", EncodeRSVP, rsvpsToSend, "WHISPER", sender)
+        end
+
+        local delay = fromGuild and (1 + math.random() * 4) or 0
+        if delay > 0 and C_Timer and C_Timer.After then
+            C_Timer.After(delay, Dispatch)
+        else
+            Dispatch()
+        end
+    end
+
+    -- If the sender has data we lack (higher rev or higher count), whisper our summary once.
+    if fromGuild then
+        local needFromThem = false
+        for owner, t in pairs(theirs) do
+            local m = mine[owner]
+            if not m
+                or m.sRev < t.sRev or m.sCnt < t.sCnt
+                or m.eRev < t.eRev or m.eCnt < t.eCnt
+                or m.rRev < t.rRev or m.rCnt < t.rCnt
+            then
+                needFromThem = true
+                break
+            end
+        end
+        if needFromThem then
+            self:SendSummary("WHISPER", sender)
+        end
+    end
+end
+
+---------------------------------------------------------------------------
+-- Reception & Strict Ownership Enforcement
+---------------------------------------------------------------------------
+local function IsRelayAllowed(channel, sender)
+    if channel ~= "WHISPER" then return false end
+    if not ns:IsGuildMember(sender) then return false end
+    if not ns:IsRelayTrusted(sender) then return false end
+    local now = GetTime()
+    if now <= globalSyncUntil then return true end
+    local peerUntil = peerSyncUntil[sender]
+    if peerUntil and now <= peerUntil then return true end
+    return false
+end
+
+-- Relayed records in the player's own name are kept (edits from another PC, reinstall
+-- recovery) but surfaced, so a forgery made by a third party gets noticed and fixed.
+local ownRelayCounts = {}
+local function NoteOwnRelayed(sender, count)
+    if count <= 0 then return end
+    local pending = ownRelayCounts[sender]
+    ownRelayCounts[sender] = (pending or 0) + count
+    if pending then return end
+    local function Flush()
+        local n = ownRelayCounts[sender]
+        ownRelayCounts[sender] = nil
+        if n and n > 0 then ns.Print(string.format(ns.L.RELAYED_OWN_RECORDS, n, sender)) end
+    end
+    if C_Timer and C_Timer.After then C_Timer.After(2, Flush) else Flush() end
+end
+
+local function CleanupStaleChunks(now)
+    for key, buf in pairs(chunkBuffers) do
+        if now - buf.ts > CHUNK_TTL then
+            chunkBuffers[key] = nil
+        end
+    end
+    for key, ps in pairs(partialSummary) do
+        if now - ps.ts > SUMMARY_TTL then
+            partialSummary[key] = nil
+        end
+    end
+end
+
+function Comm:ProcessFrame(msg, channel, sender)
+    local tag = msg:sub(1, 2)
+    local body = msg:sub(4)
+
+    -- Direct authoritative records: sender MUST equal author/player
+    if tag == "2L" then
+        local changed = false
+        for chunk in body:gmatch("[^~]+") do
+            local r = DecodeSlot(chunk)
+            if r and ns:ApplySlot(r, sender, false) then changed = true end
+        end
+        if changed then ns:Refresh() end
+
+    elseif tag == "2V" then
+        local changed = false
+        for chunk in body:gmatch("[^~]+") do
+            local ev = DecodeEvent(chunk)
+            if ev and ns:ApplyEvent(ev, sender, false) then changed = true end
+        end
+        if changed then ns:Refresh() end
+
+    elseif tag == "2C" then
+        local changed = false
+        for chunk in body:gmatch("[^~]+") do
+            local rv = DecodeRSVP(chunk)
+            if rv and ns:ApplyRSVP(rv, sender, false) then changed = true end
+        end
+        if changed then ns:Refresh() end
+
+    -- Sync relay records: WHISPER only, from guild member, inside active sync window
+    elseif tag == "2l" then
+        local relayOk = IsRelayAllowed(channel, sender)
+        local changed, ownRelayed = false, 0
+        for chunk in body:gmatch("[^~]+") do
+            local r = DecodeSlot(chunk)
+            if r then
+                -- Always allow if sender is the owner themselves; otherwise require relay permission.
+                local allowRelay = relayOk and (sender ~= r.author)
+                if (sender == r.author or allowRelay) and ns:ApplySlot(r, sender, allowRelay) then
+                    changed = true
+                    if allowRelay and r.author == ns.me then ownRelayed = ownRelayed + 1 end
+                end
+            end
+        end
+        NoteOwnRelayed(sender, ownRelayed)
+        if changed then ns:Refresh() end
+
+    elseif tag == "2v" then
+        local relayOk = IsRelayAllowed(channel, sender)
+        local changed, ownRelayed = false, 0
+        for chunk in body:gmatch("[^~]+") do
+            local ev = DecodeEvent(chunk)
+            if ev then
+                local allowRelay = relayOk and (sender ~= ev.author)
+                if (sender == ev.author or allowRelay) and ns:ApplyEvent(ev, sender, allowRelay) then
+                    changed = true
+                    if allowRelay and ev.author == ns.me then ownRelayed = ownRelayed + 1 end
+                end
+            end
+        end
+        NoteOwnRelayed(sender, ownRelayed)
+        if changed then ns:Refresh() end
+
+    elseif tag == "2c" then
+        local relayOk = IsRelayAllowed(channel, sender)
+        local changed, ownRelayed = false, 0
+        for chunk in body:gmatch("[^~]+") do
+            local rv = DecodeRSVP(chunk)
+            if rv then
+                local allowRelay = relayOk and (sender ~= rv.player)
+                if (sender == rv.player or allowRelay) and ns:ApplyRSVP(rv, sender, allowRelay) then
+                    changed = true
+                    if allowRelay and rv.player == ns.me then ownRelayed = ownRelayed + 1 end
+                end
+            end
+        end
+        NoteOwnRelayed(sender, ownRelayed)
+        if changed then ns:Refresh() end
+
+    elseif tag == "2S" then
+        -- Keyed per channel: a peer's GUILD hello and WHISPER reply can interleave; sharing
+        -- one buffer made the second "2E" reconcile against an empty summary (full dump).
+        local key = sender .. "|" .. channel
+        local now = GetTime()
+        CleanupStaleChunks(now)
+        local ps = partialSummary[key]
+        if not ps then
+            ps = { ts = now, n = 0, sum = {} }
+            partialSummary[key] = ps
+        end
+        local sum = ps.sum
+        for pair in body:gmatch("[^~]+") do
+            local owner, sR, sC, eR, eC, rR, rC = pair:match("^(.+)=([%w]+)%.(%d+):([%w]+)%.(%d+):([%w]+)%.(%d+)$")
+            if owner and not sum[owner] and ps.n >= MAX_SUMMARY_OWNERS then owner = nil end
+            if owner then
+                if not sum[owner] then ps.n = ps.n + 1 end
+                sum[owner] = {
+                    sRev = FromB36(sR) or 0, sCnt = tonumber(sC) or 0,
+                    eRev = FromB36(eR) or 0, eCnt = tonumber(eC) or 0,
+                    rRev = FromB36(rR) or 0, rCnt = tonumber(rC) or 0,
+                }
+            end
+        end
+
+    elseif tag == "2E" then
+        local key = sender .. "|" .. channel
+        local ps = partialSummary[key]
+        local theirs = ps and ps.sum or {}
+        partialSummary[key] = nil
+        self:Reconcile(sender, theirs, channel == "GUILD")
+    end
+end
+
+function Comm:OnMessage(prefix, msg, channel, sender)
+    if prefix ~= ns.PREFIX or not ns.me or type(msg) ~= "string" then return end
+    if ns.demoStore then return end -- real guild data resyncs when the demo ends
+    sender = ns.Normalize(sender)
+    if not sender or sender == ns.me then return end
+    if channel ~= "GUILD" and channel ~= "WHISPER" then return end
+    if channel == "WHISPER" and not ns:IsGuildMember(sender) then return end
+    if msg:sub(1, 1) ~= "2" then return end -- Ignore legacy v0.1 frames cleanly
+    ns.lastSyncActivity = GetTime() -- footer "Syncing..." indicator
+
+    if msg:sub(1, 3) == "2P~" then
+        local idStr, idxStr, totalStr, slice = msg:match("^2P~([^~]+)~(%d+)~(%d+)~(.*)$")
+        local idx, total = tonumber(idxStr), tonumber(totalStr)
+        if not (idStr and idx and total and slice) then return end
+        if total < 2 or total > 16 or idx < 1 or idx > total then return end
+
+        local now = GetTime()
+        CleanupStaleChunks(now)
+        local key = sender .. "|" .. channel .. "|" .. idStr
+        local buf = chunkBuffers[key]
+        if not buf then
+            -- Bounded reassembly memory: few open buffers per sender and overall.
+            local all, mine = 0, 0
+            local prefix = sender .. "|"
+            for k in pairs(chunkBuffers) do
+                all = all + 1
+                if k:sub(1, #prefix) == prefix then mine = mine + 1 end
+            end
+            if all >= MAX_CHUNK_BUFFERS or mine >= MAX_CHUNK_PER_SENDER then return end
+        end
+        if not buf or buf.total ~= total then
+            buf = { total = total, parts = {}, received = 0, ts = now }
+            chunkBuffers[key] = buf
+        end
+        if not buf.parts[idx] then
+            buf.parts[idx] = slice
+            buf.received = buf.received + 1
+            buf.ts = now
+        end
+        if buf.received == buf.total then
+            local assembled = table.concat(buf.parts)
+            chunkBuffers[key] = nil
+            self:ProcessFrame(assembled, channel, sender)
+        end
+        return
+    end
+
+    self:ProcessFrame(msg, channel, sender)
+end

@@ -6,6 +6,7 @@ ignore:
   - tools
   - README.md
   - CHANGELOG.md
+  - SECURITY.md
   - "*.zip"
 
 manual-changelog:

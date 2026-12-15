@@ -6,6 +6,7 @@ dist/
 # Local tooling / agent notes
 .claude/
 HANDOFF.md
+notes/
 
 # Windows download metadata (WSL)
 *:Zone.Identifier

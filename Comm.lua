@@ -43,6 +43,12 @@ local pendingReconcile = {} -- key -> { theirs } deferred to the end of the cool
 local globalSyncUntil = -1
 local peerSyncUntil = {}
 
+local function Dbg(...) ns.Debug(...) end
+local seenSenders = {} -- raw sender names already reported by /sw debug
+local function Where(channel, target)
+    return target and (channel .. " " .. string.format("%q", target)) or channel
+end
+
 ---------------------------------------------------------------------------
 -- Compact Base36 & Escaping Helpers
 ---------------------------------------------------------------------------
@@ -296,7 +302,10 @@ end
 local function EnqueueRaw(msg, channel, target)
     if ns.demoStore then return end -- /sw demo: sample data never leaves this client
     -- Sync replies are best effort: under flood, drop them rather than grow the queue forever.
-    if channel == "WHISPER" and #queue >= MAX_QUEUE_WHISPER then return end
+    if channel == "WHISPER" and #queue >= MAX_QUEUE_WHISPER then
+        Dbg("queue full, whisper to %q dropped", tostring(target))
+        return
+    end
     if #msg > MAX_MSG then
         -- Split oversized logical frame into multi-part 2P chunks guaranteed <= 250 bytes.
         msgSeq = msgSeq + 1
@@ -323,6 +332,7 @@ function Comm:Pump()
 
     local item = queue[1]
     if item.channel == "GUILD" and not (IsInGuild and IsInGuild()) then
+        Dbg("not in a guild, GUILD frame dropped")
         table.remove(queue, 1)
         return
     end
@@ -332,9 +342,12 @@ function Comm:Pump()
     if ok then
         table.remove(queue, 1)
         tokens = tokens - 1
+        Dbg("sent %s -> %s (%d bytes)", item.msg:sub(1, 2), Where(item.channel, item.target), #item.msg)
     else
         item.tries = item.tries + 1
         tokens = 0
+        Dbg("send FAILED %s -> %s, result=%s (try %d/%d)", item.msg:sub(1, 2),
+            Where(item.channel, item.target), tostring(result), item.tries, MAX_TRIES)
         if item.tries >= MAX_TRIES then
             table.remove(queue, 1)
         end
@@ -460,8 +473,12 @@ end
 
 local lastHello = -1000
 function Comm:Hello(force)
-    if not (IsInGuild and IsInGuild()) or not ns.me then return end
+    if not (IsInGuild and IsInGuild()) or not ns.me then
+        Dbg("hello skipped: not in a guild or player unknown")
+        return
+    end
     if not ns:GuildKey() then
+        Dbg("hello delayed: guild name not available yet")
         if C_Timer and C_Timer.After then
             C_Timer.After(5, function() Comm:Hello(force) end)
         end
@@ -470,6 +487,7 @@ function Comm:Hello(force)
     local now = GetTime()
     if not force and (now - lastHello) < 30 then return end
     lastHello = now
+    Dbg("hello: sending my summary to GUILD")
     self:SendSummary("GUILD")
 end
 
@@ -494,6 +512,7 @@ function Comm:Reconcile(sender, theirs, fromGuild)
     local rkey = sender .. "|" .. (fromGuild and "G" or "W")
     local last = lastReconcile[rkey]
     if last and now - last < RECONCILE_COOLDOWN then
+        Dbg("summary from %q deferred (cooldown)", sender)
         local pend = pendingReconcile[rkey]
         if pend then
             pend.theirs = theirs
@@ -550,6 +569,8 @@ function Comm:Reconcile(sender, theirs, fromGuild)
         end
     end
 
+    Dbg("summary from %q (%s): I send %d slots, %d events, %d check-ins", sender,
+        fromGuild and "GUILD" or "WHISPER", #slotsToSend, #eventsToSend, #rsvpsToSend)
     if #slotsToSend > 0 or #eventsToSend > 0 or #rsvpsToSend > 0 then
         table.sort(slotsToSend, SortByRev)
         table.sort(eventsToSend, SortByRev)
@@ -585,6 +606,7 @@ function Comm:Reconcile(sender, theirs, fromGuild)
             end
         end
         if needFromThem then
+            Dbg("%q has data I lack: whispering my summary", sender)
             self:SendSummary("WHISPER", sender)
         end
     end
@@ -633,86 +655,56 @@ local function CleanupStaleChunks(now)
     end
 end
 
+local RECORD_KINDS = {
+    ["2L"] = { decode = DecodeSlot, apply = "ApplySlot", owner = "author" },
+    ["2V"] = { decode = DecodeEvent, apply = "ApplyEvent", owner = "author" },
+    ["2C"] = { decode = DecodeRSVP, apply = "ApplyRSVP", owner = "player" },
+    ["2l"] = { decode = DecodeSlot, apply = "ApplySlot", owner = "author", relay = true },
+    ["2v"] = { decode = DecodeEvent, apply = "ApplyEvent", owner = "author", relay = true },
+    ["2c"] = { decode = DecodeRSVP, apply = "ApplyRSVP", owner = "player", relay = true },
+}
+
 function Comm:ProcessFrame(msg, channel, sender)
     local tag = msg:sub(1, 2)
     local body = msg:sub(4)
 
-    -- Direct authoritative records: sender MUST equal author/player
-    if tag == "2L" then
-        local changed = false
-        for chunk in body:gmatch("[^~]+") do
-            local r = DecodeSlot(chunk)
-            if r and ns:ApplySlot(r, sender, false) then changed = true end
-        end
-        if changed then ns:Refresh() end
-
-    elseif tag == "2V" then
-        local changed = false
-        for chunk in body:gmatch("[^~]+") do
-            local ev = DecodeEvent(chunk)
-            if ev and ns:ApplyEvent(ev, sender, false) then changed = true end
-        end
-        if changed then ns:Refresh() end
-
-    elseif tag == "2C" then
-        local changed = false
-        for chunk in body:gmatch("[^~]+") do
-            local rv = DecodeRSVP(chunk)
-            if rv and ns:ApplyRSVP(rv, sender, false) then changed = true end
-        end
-        if changed then ns:Refresh() end
-
-    -- Sync relay records: WHISPER only, from guild member, inside active sync window
-    elseif tag == "2l" then
-        local relayOk = IsRelayAllowed(channel, sender)
+    -- Direct authoritative records (2L/2V/2C): sender MUST equal author/player.
+    -- Sync relay records (2l/2v/2c): WHISPER only, from guild member, inside active sync window.
+    local kind = RECORD_KINDS[tag]
+    if kind then
+        local relayOk = kind.relay and IsRelayAllowed(channel, sender) or false
         local changed, ownRelayed = false, 0
+        local applied, rejected, firstReason = 0, 0, nil
         for chunk in body:gmatch("[^~]+") do
-            local r = DecodeSlot(chunk)
-            if r then
+            local rec = kind.decode(chunk)
+            local ok, reason = false, "undecodable record"
+            if rec then
+                local owner = rec[kind.owner]
                 -- Always allow if sender is the owner themselves; otherwise require relay permission.
-                local allowRelay = relayOk and (sender ~= r.author)
-                if (sender == r.author or allowRelay) and ns:ApplySlot(r, sender, allowRelay) then
-                    changed = true
-                    if allowRelay and r.author == ns.me then ownRelayed = ownRelayed + 1 end
+                local allowRelay = relayOk and (sender ~= owner)
+                if kind.relay and sender ~= owner and not allowRelay then
+                    ok, reason = false, string.format("relay of %q refused (no sync window or untrusted)", tostring(owner))
+                else
+                    ok, reason = ns[kind.apply](ns, rec, sender, allowRelay)
+                    if ok and allowRelay and owner == ns.me then ownRelayed = ownRelayed + 1 end
                 end
             end
-        end
-        NoteOwnRelayed(sender, ownRelayed)
-        if changed then ns:Refresh() end
-
-    elseif tag == "2v" then
-        local relayOk = IsRelayAllowed(channel, sender)
-        local changed, ownRelayed = false, 0
-        for chunk in body:gmatch("[^~]+") do
-            local ev = DecodeEvent(chunk)
-            if ev then
-                local allowRelay = relayOk and (sender ~= ev.author)
-                if (sender == ev.author or allowRelay) and ns:ApplyEvent(ev, sender, allowRelay) then
-                    changed = true
-                    if allowRelay and ev.author == ns.me then ownRelayed = ownRelayed + 1 end
-                end
+            if ok then
+                changed = true
+                applied = applied + 1
+            else
+                rejected = rejected + 1
+                firstReason = firstReason or reason
             end
         end
-        NoteOwnRelayed(sender, ownRelayed)
+        Dbg("recv %s from %q via %s: %d applied, %d ignored%s", tag, sender, channel, applied, rejected,
+            firstReason and (" (" .. tostring(firstReason) .. ")") or "")
+        if kind.relay then NoteOwnRelayed(sender, ownRelayed) end
         if changed then ns:Refresh() end
+        return
+    end
 
-    elseif tag == "2c" then
-        local relayOk = IsRelayAllowed(channel, sender)
-        local changed, ownRelayed = false, 0
-        for chunk in body:gmatch("[^~]+") do
-            local rv = DecodeRSVP(chunk)
-            if rv then
-                local allowRelay = relayOk and (sender ~= rv.player)
-                if (sender == rv.player or allowRelay) and ns:ApplyRSVP(rv, sender, allowRelay) then
-                    changed = true
-                    if allowRelay and rv.player == ns.me then ownRelayed = ownRelayed + 1 end
-                end
-            end
-        end
-        NoteOwnRelayed(sender, ownRelayed)
-        if changed then ns:Refresh() end
-
-    elseif tag == "2S" then
+    if tag == "2S" then
         -- Keyed per channel: a peer's GUILD hello and WHISPER reply can interleave; sharing
         -- one buffer made the second "2E" reconcile against an empty summary (full dump).
         local key = sender .. "|" .. channel
@@ -749,10 +741,20 @@ end
 function Comm:OnMessage(prefix, msg, channel, sender)
     if prefix ~= ns.PREFIX or not ns.me or type(msg) ~= "string" then return end
     if ns.demoStore then return end -- real guild data resyncs when the demo ends
+    local rawSender = sender
     sender = ns.Normalize(sender)
     if not sender or sender == ns.me then return end
+    if ns.IsDebug() and not seenSenders[rawSender] then
+        seenSenders[rawSender] = true
+        Dbg("first message from raw sender %q -> %q (me=%q, channel %s)",
+            tostring(rawSender), sender, tostring(ns.me), tostring(channel))
+    end
     if channel ~= "GUILD" and channel ~= "WHISPER" then return end
-    if channel == "WHISPER" and not ns:IsGuildMember(sender) then return end
+    if channel == "WHISPER" and not ns:IsGuildMember(sender) then
+        Dbg("whisper from %q ignored: not in my guild roster (%s)", sender,
+            next(ns.roster) == nil and "roster not loaded yet" or "name not found")
+        return
+    end
     if msg:sub(1, 1) ~= "2" then return end -- Ignore legacy v0.1 frames cleanly
     ns.lastSyncActivity = GetTime() -- footer "Syncing..." indicator
 

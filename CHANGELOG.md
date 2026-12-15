@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1
+
+- Sync diagnostics: `/sw status` (name, guild, roster, records seen) and `/sw debug` (logs every frame sent or received and why a record is ignored).
+
 ## 0.4.0 — first public release
 
 - **Demo mode** (`/sw demo`): fills the planner with a sample guild (availability, events, check-ins) to try the addon solo or take screenshots. Nothing is saved or sent to the guild; real data resyncs when the demo ends.

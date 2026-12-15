@@ -3,7 +3,7 @@
 local ADDON, ns = ...
 local L = ns.L
 
-ns.VERSION = "0.4.0"
+ns.VERSION = "0.4.1"
 ns.SCHEMA_VERSION = 2
 ns.PREFIX = "SchedWoW" -- Addon message prefix (max 16 chars)
 ns.LOGO = "Interface\\AddOns\\" .. ADDON .. "\\Media\\Logo" -- 64x64 TGA (addon list, minimap button)
@@ -113,6 +113,17 @@ ns.IS_FOREVER = interface >= 16000 and interface < 20000
 ---------------------------------------------------------------------------
 function ns.Print(msg)
     print("|cffd4a74aScheduleWoW|r : " .. tostring(msg))
+end
+
+-- Sync diagnostics (/sw debug): off by default, kept across /reload so login traffic is visible.
+function ns.IsDebug()
+    return ns.db ~= nil and ns.db.debug == true
+end
+
+function ns.Debug(fmt, ...)
+    if not ns.IsDebug() then return end
+    local ok, text = pcall(string.format, fmt, ...)
+    print("|cff8a8a8aSW debug|r " .. (ok and text or tostring(fmt)))
 end
 
 function ns.HasBit(mask, b)
@@ -539,17 +550,19 @@ end
 
 function ns:ApplySlot(r, sender, isRelay)
     local slots = self:Slots()
-    if not slots or type(r) ~= "table" then return false end
-    if not isRelay and sender and sender ~= r.author then return false end
-    if not self:ValidSlot(r) then return false end
-    if isRelay and r.rev > GetServerTime() + ns.MAX_RELAY_REV_SKEW then return false end
+    if not slots or type(r) ~= "table" then return false, "no guild store" end
+    if not isRelay and sender and sender ~= r.author then
+        return false, string.format("sender %q ~= author %q", sender, tostring(r.author))
+    end
+    if not self:ValidSlot(r) then return false, "invalid or expired slot" end
+    if isRelay and r.rev > GetServerTime() + ns.MAX_RELAY_REV_SKEW then return false, "relayed rev too far ahead" end
 
     local cur = slots[r.id]
     if cur then
-        if cur.author ~= r.author then return false end
-        if cur.rev >= r.rev then return false end
+        if cur.author ~= r.author then return false, "author mismatch" end
+        if cur.rev >= r.rev then return false, "already up to date" end
     elseif OverQuota(slots, "author", r.author, ns.MAX_SLOTS_PER_AUTHOR) then
-        return false
+        return false, "author quota reached"
     end
 
     r.class = type(r.class) == "string" and r.class:upper() or ""
@@ -571,17 +584,19 @@ end
 
 function ns:ApplyEvent(ev, sender, isRelay)
     local events = self:Events()
-    if not events or type(ev) ~= "table" then return false end
-    if not isRelay and sender and sender ~= ev.author then return false end
-    if not self:ValidEvent(ev) then return false end
-    if isRelay and ev.rev > GetServerTime() + ns.MAX_RELAY_REV_SKEW then return false end
+    if not events or type(ev) ~= "table" then return false, "no guild store" end
+    if not isRelay and sender and sender ~= ev.author then
+        return false, string.format("sender %q ~= author %q", sender, tostring(ev.author))
+    end
+    if not self:ValidEvent(ev) then return false, "invalid or expired event" end
+    if isRelay and ev.rev > GetServerTime() + ns.MAX_RELAY_REV_SKEW then return false, "relayed rev too far ahead" end
 
     local cur = events[ev.id]
     if cur then
-        if cur.author ~= ev.author then return false end
-        if cur.rev >= ev.rev then return false end
+        if cur.author ~= ev.author then return false, "author mismatch" end
+        if cur.rev >= ev.rev then return false, "already up to date" end
     elseif OverQuota(events, "author", ev.author, ns.MAX_EVENTS_PER_AUTHOR) then
-        return false
+        return false, "author quota reached"
     end
 
     ev.class = type(ev.class) == "string" and ev.class:upper() or ""
@@ -602,17 +617,19 @@ end
 
 function ns:ApplyRSVP(rv, sender, isRelay)
     local rsvps = self:RSVPs()
-    if not rsvps or type(rv) ~= "table" then return false end
-    if not isRelay and sender and sender ~= rv.player then return false end
-    if not self:ValidRSVP(rv) then return false end
-    if isRelay and rv.rev > GetServerTime() + ns.MAX_RELAY_REV_SKEW then return false end
+    if not rsvps or type(rv) ~= "table" then return false, "no guild store" end
+    if not isRelay and sender and sender ~= rv.player then
+        return false, string.format("sender %q ~= player %q", sender, tostring(rv.player))
+    end
+    if not self:ValidRSVP(rv) then return false, "invalid or expired check-in" end
+    if isRelay and rv.rev > GetServerTime() + ns.MAX_RELAY_REV_SKEW then return false, "relayed rev too far ahead" end
 
     local cur = rsvps[rv.id]
     if cur then
-        if cur.player ~= rv.player then return false end
-        if cur.rev >= rv.rev then return false end
+        if cur.player ~= rv.player then return false, "player mismatch" end
+        if cur.rev >= rv.rev then return false, "already up to date" end
     elseif OverQuota(rsvps, "player", rv.player, ns.MAX_RSVPS_PER_PLAYER) then
-        return false
+        return false, "player quota reached"
     end
 
     rv.class = type(rv.class) == "string" and rv.class:upper() or ""
@@ -1410,7 +1427,15 @@ ns.roster = {}
 ns.rosterRank = {}     -- normalized name -> guild rank index (0 = Guild Master)
 ns.rosterRankName = {} -- rank index -> rank name (fallback when GuildControl API is missing)
 
+local lastRosterCount = -1
 function ns:UpdateRoster()
+    if ns.IsDebug() then
+        local n = GetNumGuildMembers and GetNumGuildMembers() or 0
+        if n ~= lastRosterCount then
+            lastRosterCount = n
+            ns.Debug("guild roster: %d members", n)
+        end
+    end
     wipe(self.roster)
     wipe(self.rosterRank)
     wipe(self.rosterRankName)
@@ -1515,6 +1540,57 @@ if CreateFrame then
     end)
 end
 
+-- /sw status: everything the sync depends on, to compare the output of two clients.
+function ns:PrintStatus()
+    local P = ns.Print
+    local build = GetBuildInfo and select(4, GetBuildInfo())
+    P(string.format("v%s | interface %s | Forever mode %s", ns.VERSION, tostring(build), tostring(ns.IS_FOREVER)))
+    local rawName, rawRealm = UnitName and UnitName("player")
+    local realm = GetNormalizedRealmName and GetNormalizedRealmName()
+    P(string.format("UnitName=%q realm=%q normRealm=%q -> me=%q",
+        tostring(rawName), tostring(rawRealm), tostring(realm), tostring(self.me)))
+    P(string.format("IsInGuild=%s GuildKey=%q demo=%s",
+        tostring(IsInGuild and IsInGuild() or false), tostring(self:GuildKey()), tostring(self.demoStore ~= nil)))
+
+    local n, sample = 0, {}
+    for name in pairs(self.roster) do
+        n = n + 1
+        if #sample < 3 then sample[#sample + 1] = string.format("%q", name) end
+    end
+    local rawFirst = GetGuildRosterInfo and GetNumGuildMembers and GetNumGuildMembers() > 0
+        and GetGuildRosterInfo(1) or nil
+    P(string.format("roster=%d (me listed: %s) sample: %s | raw roster[1]=%q",
+        n, tostring(self.roster[self.me or ""] == true), table.concat(sample, ", "), tostring(rawFirst)))
+    P(string.format("relay trust: %s | send queue: %d",
+        self:DescribeRelayTrust(), self.Comm and self.Comm:QueueSize() or -1))
+
+    local store = self:GuildStore()
+    if not store then
+        P("guild store: none (not in a guild yet?)")
+        return
+    end
+    local mine, others, authors = 0, 0, {}
+    local function count(list, field)
+        for _, rec in pairs(list) do
+            if not rec.deleted then
+                if rec[field] == self.me then mine = mine + 1 else
+                    others = others + 1
+                    authors[rec[field]] = true
+                end
+            end
+        end
+    end
+    count(store.slots, "author")
+    count(store.events, "author")
+    count(store.rsvps, "player")
+    local names = {}
+    for a in pairs(authors) do names[#names + 1] = string.format("%q", a) end
+    P(string.format("records: mine=%d others=%d from: %s", mine, others,
+        #names > 0 and table.concat(names, ", ") or "-"))
+    local last = self.lastSyncActivity and GetTime and (GetTime() - self.lastSyncActivity)
+    P("last addon message received: " .. (last and string.format("%ds ago", math.floor(last)) or "never"))
+end
+
 -- /sw relay [guild | rank <N> | none]; N is 1-based as listed (1 = Guild Master).
 function ns:RelaySlash(args)
     if not self:GuildKey() then ns.Print(L.NOT_IN_GUILD) return end
@@ -1560,6 +1636,18 @@ if SlashCmdList then
         end
         if msg == "demo" then
             if ns.Demo then ns.Demo:Toggle() end
+            return
+        end
+        if msg == "debug" then
+            if ns.db then
+                ns.db.debug = not ns.db.debug or nil
+                ns.Print("Sync debug: " .. (ns.db.debug and "ON (/sw debug again to turn off)" or "OFF"))
+                if ns.db.debug then ns:PrintStatus() end
+            end
+            return
+        end
+        if msg == "status" then
+            ns:PrintStatus()
             return
         end
         local relayArgs = msg:match("^relay%s*(.*)$")

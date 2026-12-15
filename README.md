@@ -55,6 +55,8 @@ Your guildmates need the addon too: sync only happens between players who have i
 | `/sw` or `/schedulewow` | Open / close the planner |
 | `/sw demo` | Toggle demo mode (sample guild, nothing saved or sent) |
 | `/sw sync` | Force a sync with the guild |
+| `/sw status` | Show what the sync relies on (your name, guild, roster, records) |
+| `/sw debug` | Toggle sync diagnostics in chat (every frame sent/received, and why a record is ignored) |
 | `/sw relay` | Show the relay trust setting and guild ranks |
 | `/sw relay guild` \| `rank <N>` \| `none` | Accept relayed data from any member, ranks 1..N only, or nobody |
 

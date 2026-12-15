@@ -3,7 +3,7 @@
 local ADDON, ns = ...
 local L = ns.L
 
-ns.VERSION = "0.4.1"
+ns.VERSION = "0.4.2"
 ns.SCHEMA_VERSION = 2
 ns.PREFIX = "SchedWoW" -- Addon message prefix (max 16 chars)
 ns.LOGO = "Interface\\AddOns\\" .. ADDON .. "\\Media\\Logo" -- 64x64 TGA (addon list, minimap button)
@@ -1439,12 +1439,30 @@ function ns:UpdateRoster()
     wipe(self.roster)
     wipe(self.rosterRank)
     wipe(self.rosterRankName)
+    local myGuid = UnitGUID and UnitGUID("player")
+    local short = self.shortMe
+    local myLevel = UnitLevel and UnitLevel("player")
+    local myClass = UnitClass and select(2, UnitClass("player"))
+    local byGuid, anyGuid, byMeta, metaCount = nil, false, nil, 0
+    local firstNames = {} -- first name -> full name, or false when several members share it
     local n = GetNumGuildMembers and GetNumGuildMembers() or 0
     for i = 1, n do
-        local name, rankName, rankIndex = GetGuildRosterInfo(i)
+        local name, rankName, rankIndex, level, _, _, _, _, isOnline, _, classFile,
+            _, _, _, _, _, guid = GetGuildRosterInfo(i)
         local norm = ns.Normalize(name)
         if norm then
             self.roster[norm] = true
+            if guid then anyGuid = true end
+            if myGuid and guid == myGuid then
+                byGuid = norm
+            elseif short and isOnline and level == myLevel and classFile == myClass
+                and (norm == short or norm:sub(1, #short + 1) == short .. " ") then
+                byMeta, metaCount = norm, metaCount + 1
+            end
+            local first = norm:match("^(%S+) ")
+            if first then
+                firstNames[first] = (firstNames[first] == nil) and norm or false
+            end
             rankIndex = tonumber(rankIndex)
             if rankIndex then
                 self.rosterRank[norm] = rankIndex
@@ -1454,6 +1472,114 @@ function ns:UpdateRoster()
             end
         end
     end
+    self.rosterFirstNames = firstNames
+    -- My full name as the guild sees it: GUID match; the look-alike fallback (unique online
+    -- member with my first name, level and class) only when the roster carries no GUID at all.
+    self.rosterSelf = byGuid or (not anyGuid and metaCount == 1 and byMeta) or nil
+    if self.me then self:ResolveMe() end
+end
+
+---------------------------------------------------------------------------
+-- Full character name. Forever: UnitName("player") is the first name only ("William") while
+-- addon message senders and the guild roster carry the full name ("William Grimwell"). Peers
+-- only accept records whose author equals the sender, so `ns.me` must be the full name.
+-- v0.4.1 and older stored records under first names: they are renamed, never deleted
+-- (SavedVariables are shared by every character of the account).
+---------------------------------------------------------------------------
+local function RekeyOwned(list, old, new)
+    local moved, found = {}, {}
+    for id, rec in pairs(list) do
+        if rec.author == old then found[id] = rec end
+    end
+    -- Mutate after the traversal: adding keys inside pairs() is undefined in Lua.
+    for id, rec in pairs(found) do
+        local _, num = ns.ParseOwnedId(id)
+        if num then
+            list[id] = nil
+            local newId = new .. "@" .. num
+            local cur = list[newId]
+            -- Same author and number = same record: keep the newest revision.
+            if not cur or cur.rev < rec.rev then
+                rec.id, rec.author = newId, new
+                list[newId] = rec
+            end
+            moved[id] = newId
+        end
+    end
+    return moved
+end
+
+-- Renames `old` to `new` in one guild store: authored slots and events, check-ins, and the
+-- check-ins of other players on renamed events. `viaRelay` flags are kept as they are.
+local function RenameInStore(g, old, new)
+    if type(g) ~= "table" or old == new then return 0 end
+    local n = 0
+    for _ in pairs(RekeyOwned(g.slots or {}, old, new)) do n = n + 1 end
+    local evMap = RekeyOwned(g.events or {}, old, new)
+    for _ in pairs(evMap) do n = n + 1 end
+    local rekeyed = {}
+    for id, rv in pairs(g.rsvps or {}) do
+        local eventId = evMap[rv.eventId] or rv.eventId
+        local player = rv.player == old and new or rv.player
+        if eventId ~= rv.eventId or player ~= rv.player then
+            g.rsvps[id] = nil
+            rv.eventId, rv.player = eventId, player
+            rv.id = eventId .. "|" .. player
+            rekeyed[#rekeyed + 1] = rv
+            n = n + 1
+        end
+    end
+    for _, rv in ipairs(rekeyed) do
+        local cur = g.rsvps[rv.id]
+        if not cur or cur.rev < rv.rev then g.rsvps[rv.id] = rv end
+    end
+    return n
+end
+
+-- Records under a guildmate's first name only (sent or relayed by v0.4.1 and older) belong to
+-- the one member with that first name; ambiguous first names are left alone.
+function ns:RenameShortNameGhosts()
+    local key = self:GuildKey()
+    local g = key and key ~= ns.DEMO_GUILD_KEY and self.db and self.db.guilds[key]
+    local firstNames = self.rosterFirstNames
+    if not ns.IS_FOREVER or type(g) ~= "table" or not firstNames or next(self.roster) == nil then
+        return 0
+    end
+    local ghosts = {}
+    local function Check(name)
+        if name and not self.roster[name] and firstNames[name] then ghosts[name] = firstNames[name] end
+    end
+    for _, r in pairs(g.slots or {}) do Check(r.author) end
+    for _, ev in pairs(g.events or {}) do Check(ev.author) end
+    for _, rv in pairs(g.rsvps or {}) do Check(rv.player) end
+    local n = 0
+    for ghost, full in pairs(ghosts) do n = n + RenameInStore(g, ghost, full) end
+    return n
+end
+
+local NORMALIZE_INTERVAL = 60 -- seconds between two scans for first-name records
+function ns:ResolveMe()
+    local full = self.rosterSelf
+    if not full or not self.me then return end
+    -- One character per session: never re-attribute once resolved.
+    if self.meResolved and full ~= self.me then return end
+    local firstTime = not self.meResolved
+    self.meResolved = true
+    self.me = full
+    local now = GetTime and GetTime() or 0
+    if not firstTime and self.lastNormalize and now - self.lastNormalize < NORMALIZE_INTERVAL then return end
+    self.lastNormalize = now
+
+    local n = 0
+    local short = self.shortMe
+    if short and short ~= full and self.db then
+        -- Every guild store, current guild known or not, demo running or not (real db only).
+        for _, g in pairs(self.db.guilds) do n = n + RenameInStore(g, short, full) end
+        if firstTime then ns.Debug("my name: %q -> %q (%d records renamed)", short, full, n) end
+    end
+    local ghosts = self:RenameShortNameGhosts()
+    if ghosts > 0 then ns.Debug("%d records renamed from a guildmate's first name", ghosts) end
+    if firstTime or n + ghosts > 0 then self:Refresh() end
 end
 
 -- Fails closed: until the guild roster is loaded (or after leaving the guild) nobody is a
@@ -1493,6 +1619,8 @@ if CreateFrame then
 
         elseif event == "PLAYER_LOGIN" then
             ns.me = ns.Normalize(UnitName("player"))
+            ns.shortMe = ns.me
+            ns:ResolveMe() -- full name from the roster when it is already loaded
             if C_ChatInfo and C_ChatInfo.RegisterAddonMessagePrefix then
                 C_ChatInfo.RegisterAddonMessagePrefix(ns.PREFIX)
             end
@@ -1547,8 +1675,9 @@ function ns:PrintStatus()
     P(string.format("v%s | interface %s | Forever mode %s", ns.VERSION, tostring(build), tostring(ns.IS_FOREVER)))
     local rawName, rawRealm = UnitName and UnitName("player")
     local realm = GetNormalizedRealmName and GetNormalizedRealmName()
-    P(string.format("UnitName=%q realm=%q normRealm=%q -> me=%q",
-        tostring(rawName), tostring(rawRealm), tostring(realm), tostring(self.me)))
+    P(string.format("UnitName=%q realm=%q normRealm=%q -> me=%q (full name from roster: %s)",
+        tostring(rawName), tostring(rawRealm), tostring(realm), tostring(self.me),
+        self.meResolved and "yes" or "NO"))
     P(string.format("IsInGuild=%s GuildKey=%q demo=%s",
         tostring(IsInGuild and IsInGuild() or false), tostring(self:GuildKey()), tostring(self.demoStore ~= nil)))
 

@@ -218,8 +218,9 @@ local function CreateClient(cfg)
     env.InCombatLockdown = function() return client.inCombat end
     env.IsInGuild = function() return client.guild ~= nil end
     env.GetGuildInfo = function() return client.guild end
+    -- Forever: UnitName("player") is the first name only; senders and the roster use the full name.
     env.UnitName = function(unit)
-        if unit == "player" then return client.name end
+        if unit == "player" then return (client.name:match("^(%S+)")) end
         local idx = unit:match("^party(%d+)$")
         if idx then return client.groupMembers[tonumber(idx)] end
         idx = unit:match("^raid(%d+)$")
@@ -238,11 +239,17 @@ local function CreateClient(cfg)
     end
     env.GetNumGuildMembers = function() return #Bus.guildMembers end
     local RANK_NAMES = { "Maître", "Officier", "Vétéran", "Membre", "Recrue" }
+    env.UnitGUID = function(unit)
+        if unit == "player" then return "Player-1-" .. client.name end
+        return nil
+    end
     env.GetGuildRosterInfo = function(i)
         local name = Bus.guildMembers[i]
         if not name then return nil end
         local idx = Bus.guildRanks[name] or 3
-        return name, RANK_NAMES[idx + 1], idx
+        -- Forever roster entries carry the realm suffix like addon message senders.
+        return name .. "-ForeverRealm", RANK_NAMES[idx + 1], idx, 60, "", "", "", "", true, 0, "WARRIOR",
+            0, 0, false, false, 0, "Player-1-" .. name
     end
     env.GuildControlGetNumRanks = function() return #RANK_NAMES end
     env.GuildControlGetRankName = function(i) return RANK_NAMES[i] end
@@ -1944,6 +1951,128 @@ RunTest("17. Hardening (roster fail-closed, own relays not re-sent, quotas, reco
     for i = sent + 1, #Bus.allSentPackets do
         assert(Bus.allSentPackets[i].msg:sub(1, 2) ~= "2L", "undo after demo exit broadcasts nothing")
     end
+end)
+
+---------------------------------------------------------------------------
+-- TEST 18: Forever first-name UnitName (v0.4.1 in-game bug)
+---------------------------------------------------------------------------
+RunTest("18. Full name from roster (first-name UnitName, migration, ghost purge, live sync)", function()
+    Bus:Reset()
+    local now = Bus.nowServer
+    -- SavedVariables written by v0.4.1: my records under "William", a guildmate's relayed
+    -- records under "Hotoria", plus a check-in by that guildmate on my event.
+    local key = "Les Gardiens|Alliance"
+    local db = {
+        schemaVersion = 2,
+        guilds = {
+            [key] = {
+                slots = {
+                    ["William@11"] = { id = "William@11", author = "William", rev = now - 100,
+                        startTs = now + 3600, endTs = now + 7200, roles = 4, cats = 2, instances = {},
+                        customText = "", deleted = false, class = "WARRIOR", level = 15 },
+                    ["Hotoria@12"] = { id = "Hotoria@12", author = "Hotoria", rev = now - 90,
+                        startTs = now + 3600, endTs = now + 7200, roles = 2, cats = 2, instances = {},
+                        customText = "", deleted = false, class = "PRIEST", level = 15 },
+                    ["Alex@14"] = { id = "Alex@14", author = "Alex", rev = now - 90,
+                        startTs = now + 3600, endTs = now + 7200, roles = 2, cats = 2, instances = {},
+                        customText = "", deleted = false, class = "MAGE", level = 15 },
+                },
+                events = {
+                    ["William@13"] = { id = "William@13", author = "William", rev = now - 80,
+                        startTs = now + 86400, endTs = now + 90000, instanceId = "", title = "Raid",
+                        note = "", deleted = false, class = "WARRIOR", level = 15 },
+                },
+                rsvps = {
+                    ["William@13|Hotoria Portsall"] = { id = "William@13|Hotoria Portsall",
+                        eventId = "William@13", player = "Hotoria Portsall", status = "yes", roles = 2,
+                        rev = now - 70, deleted = false, class = "PRIEST", level = 15 },
+                    ["William@13|William"] = { id = "William@13|William", eventId = "William@13",
+                        player = "William", status = "yes", roles = 4, rev = now - 60, deleted = false },
+                },
+            },
+        },
+    }
+    db.guilds["Autre Guilde|Alliance"] = { events = {}, rsvps = {}, slots = {
+        ["William@15"] = { id = "William@15", author = "William", rev = now - 50, startTs = now + 3600,
+            endTs = now + 7200, roles = 4, cats = 2, instances = {}, customText = "", deleted = false },
+    } }
+    Bus.guildMembers = { "Hotoria Portsall", "Alex Un", "Alex Deux" }
+    local w = CreateClient({ name = "William Grimwell", initialDB = db })
+    local h = CreateClient({ name = "Hotoria Portsall", class = "PRIEST" })
+    for _, c in ipairs({ w, h }) do c:FireEvent("GUILD_ROSTER_UPDATE") end
+
+    assert(w.ns.me == "William Grimwell" and w.ns.meResolved, "ns.me is the full name from the roster")
+    assert(h.ns.me == "Hotoria Portsall", "every client resolves its full name")
+    local g = w.ns:GuildStore()
+    assert(g.slots["William@11"] == nil and g.slots["William Grimwell@11"], "own slot renamed")
+    assert(g.slots["William Grimwell@11"].author == "William Grimwell", "own slot author renamed")
+    assert(g.events["William Grimwell@13"] and g.events["William@13"] == nil, "own event renamed")
+    assert(g.rsvps["William Grimwell@13|Hotoria Portsall"], "guildmate check-in follows the renamed event")
+    assert(g.rsvps["William Grimwell@13|William Grimwell"], "own check-in renamed")
+    assert(g.slots["Hotoria@12"] == nil and g.slots["Hotoria Portsall@12"], "guildmate first-name record renamed, not deleted")
+    assert(g.slots["Hotoria Portsall@12"].author == "Hotoria Portsall")
+    assert(g.slots["Alex@14"], "ambiguous first name (two members) is left alone")
+    -- Another guild store of the same account is migrated too (not only the current guild).
+    assert(w.ns.db.guilds["Autre Guilde|Alliance"].slots["William Grimwell@15"], "every guild store migrated")
+
+    -- Live edits are now accepted by the peer (sender == author), without any resync.
+    Bus:FlushAll()
+    local sent = #Bus.allSentPackets
+    local s = w.ns:AddMySlot(now + 10800, now + 14400, { roles = 1, cats = 2 })
+    Bus:FlushAll()
+    assert(s and s.author == "William Grimwell", "new slots carry the full name")
+    assert(h.ns:Slots()[s.id], "guildmate receives a live slot without /reload")
+    assert(h.ns:Events()["William Grimwell@13"], "guildmate got the renamed event through the login sync")
+    local rv = h.ns:SetMyRSVP("William Grimwell@13", "maybe", 2)
+    Bus:FlushAll()
+    assert(rv and w.ns:RSVPs()[rv.id] and w.ns:RSVPs()[rv.id].status == "maybe", "live check-in accepted")
+    -- My own GUILD echo is recognized again (no self-processing).
+    for i = sent + 1, #Bus.allSentPackets do
+        assert(Bus.allSentPackets[i].msg:find("~William~", 1, true) == nil, "nothing sent under the first name")
+    end
+end)
+
+---------------------------------------------------------------------------
+-- TEST 19: Name resolution edge cases (homonym, unresolved, lock)
+---------------------------------------------------------------------------
+RunTest("19. Name resolution edge cases (homonym GUID, no sync while unresolved, lock)", function()
+    Bus:Reset()
+    local w = CreateClient({ name = "William Grimwell" })
+    local h = CreateClient({ name = "Hotoria Portsall" })
+    for _, c in ipairs({ w, h }) do c:FireEvent("GUILD_ROSTER_UPDATE") end
+    Bus:FlushAll()
+
+    -- Fresh session where only a same-level, same-class homonym is listed (different GUID).
+    local ns = w.ns
+    ns.meResolved, ns.me, ns.rosterSelf, ns.lastNormalize = nil, "William", nil, nil
+    Bus.guildMembers = { "William Autre", "Hotoria Portsall" }
+    w:FireEvent("GUILD_ROSTER_UPDATE")
+    assert(ns.rosterSelf == nil and ns.me == "William" and not ns.meResolved,
+        "a homonym with another GUID is never taken for me")
+
+    local sent = #Bus.allSentPackets
+    ns.Comm:Hello(true)
+    Bus:Advance(1)
+    Bus:FlushAll(4)
+    for i = sent + 1, #Bus.allSentPackets do
+        assert(Bus.allSentPackets[i].from ~= "William Grimwell", "no sync traffic while my full name is unknown")
+    end
+
+    -- Roster now lists me: resolution happens, the pending hello goes out, and the name is locked.
+    Bus.guildMembers = { "William Grimwell", "William Autre", "Hotoria Portsall" }
+    w:FireEvent("GUILD_ROSTER_UPDATE")
+    assert(ns.me == "William Grimwell" and ns.meResolved, "resolved once the roster lists me")
+    Bus:Advance(6)
+    Bus:FlushAll()
+    local hello = false
+    for i = sent + 1, #Bus.allSentPackets do
+        local p = Bus.allSentPackets[i]
+        if p.from == "William Grimwell" and p.channel == "GUILD" and p.msg:sub(1, 2) == "2E" then hello = true end
+    end
+    assert(hello, "the delayed hello is sent after resolution")
+    ns.rosterSelf = "William Autre"
+    ns:ResolveMe()
+    assert(ns.me == "William Grimwell", "the resolved name is locked for the session")
 end)
 
 ---------------------------------------------------------------------------

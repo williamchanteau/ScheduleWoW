@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.2
+
+- **Fix: live sync between guildmates on Forever.** `UnitName("player")` only returns the first name there, while addon messages and the guild roster use the full name, so every live update was rejected and data only arrived through the login sync after a `/reload`. Your full name now comes from the guild roster (matched by GUID), and sync waits until it is known. Records saved under a first name by older versions are renamed to the full name, never deleted.
+
 ## 0.4.1
 
 - Sync diagnostics: `/sw status` (name, guild, roster, records seen) and `/sw debug` (logs every frame sent or received and why a record is ignored).

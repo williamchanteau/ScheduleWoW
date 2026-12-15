@@ -472,6 +472,7 @@ function Comm:SendSummary(channel, target)
 end
 
 local lastHello = -1000
+local helloWaiting = false
 function Comm:Hello(force)
     if not (IsInGuild and IsInGuild()) or not ns.me then
         Dbg("hello skipped: not in a guild or player unknown")
@@ -481,6 +482,25 @@ function Comm:Hello(force)
         Dbg("hello delayed: guild name not available yet")
         if C_Timer and C_Timer.After then
             C_Timer.After(5, function() Comm:Hello(force) end)
+        end
+        return
+    end
+    -- Forever: no sync before the guild roster gives my full name, or peers would reject
+    -- everything I send under the first-name-only UnitName(). Keep asking for the roster.
+    if ns.IS_FOREVER and not ns.meResolved then
+        if helloWaiting then return end
+        helloWaiting = true
+        Dbg("hello delayed: waiting for my full name from the guild roster")
+        if C_GuildInfo and C_GuildInfo.GuildRoster then
+            C_GuildInfo.GuildRoster()
+        elseif GuildRoster then
+            GuildRoster()
+        end
+        if C_Timer and C_Timer.After then
+            C_Timer.After(5, function()
+                helloWaiting = false
+                Comm:Hello(force)
+            end)
         end
         return
     end
@@ -617,6 +637,8 @@ end
 ---------------------------------------------------------------------------
 local function IsRelayAllowed(channel, sender)
     if channel ~= "WHISPER" then return false end
+    -- Until my full name is known I cannot tell my own relayed records from others'.
+    if ns.IS_FOREVER and not ns.meResolved then return false end
     if not ns:IsGuildMember(sender) then return false end
     if not ns:IsRelayTrusted(sender) then return false end
     local now = GetTime()

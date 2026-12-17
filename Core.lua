@@ -3,7 +3,7 @@
 local ADDON, ns = ...
 local L = ns.L
 
-ns.VERSION = "0.5.0"
+ns.VERSION = "0.6.0"
 ns.SCHEMA_VERSION = 2
 ns.PREFIX = "SchedWoW" -- Addon message prefix (max 16 chars)
 ns.LOGO = "Interface\\AddOns\\" .. ADDON .. "\\Media\\Logo" -- 64x64 TGA (addon list, minimap button)

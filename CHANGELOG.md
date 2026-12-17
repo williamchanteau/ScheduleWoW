@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0
+
+- **Dungeon artwork:** the event detail shows the instance in the background: the loading screen of each Forever dungeon and raid, the Encounter Journal painting of the classic ones, framed to keep the subject in view. For an event with several instances, the first one is shown; custom events keep a plain header. The images come from the game client, so the addon does not grow.
+- **Events tab first:** the Events tab now comes before Availability, and the planner opens on it.
+- Screenshots retaken.
+
 ## 0.5.0
 
 - **Several instances per event:** tick up to 4 dungeons (or raids) in the event dialog ("we pick on the spot"). The title lists them all and hovering it in the detail panel shows the full list. Guildmates still on 0.4.x see the event with its first instance; check-ins keep working both ways.

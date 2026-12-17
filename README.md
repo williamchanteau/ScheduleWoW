@@ -22,10 +22,11 @@ Everyone in the guild paints the hours they can play on a shared week grid, so y
 - Undo after deleting a slot; adjacent slots with the same settings merge automatically.
 
 **Events**
-- Create dungeon, raid or custom events from a button or by dragging on the grid; guild availability is shown in the background to pick a good time.
+- The planner opens on the Events tab. Create dungeon, raid or custom events from a button or by dragging on the grid; guild availability is shown in the background to pick a good time.
 - Offer several dungeons (or raids) in one event, up to 4, and pick on the spot.
 - Several events can run at the same time: drag even over an existing event; overlapping events are shown side by side.
 - Built-in instance list (Forever dungeons and raids plus the classic ones), in English and French.
+- The event detail shows the instance's artwork in the background (the loading screen of each Forever dungeon and raid, the Encounter Journal painting of the classic ones).
 - Sign up as Signed up / Maybe / Absent with your role(s); live role counts and a fill bar for raids.
 - Right-click an event card to sign up quickly; organizers can edit or delete their events.
 - "Invite all signed up": invites every signed-up player, converting to a raid when needed.

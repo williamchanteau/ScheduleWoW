@@ -79,8 +79,6 @@ The addon is plain Lua with no external libraries. An out-of-game test suite sim
 lua tests/test_sync.lua   # Lua 5.1, LuaJIT or Lua 5.3/5.4
 ```
 
-Things that need the real game client (rendering, mouse, Blizzard menus) are listed in [`tests/INGAME_CHECKLIST.md`](tests/INGAME_CHECKLIST.md).
-
 Bug reports and suggestions are welcome in [Issues](../../issues). For a Lua error, please run `/console scriptErrors 1` and paste the full error text.
 
 ## License

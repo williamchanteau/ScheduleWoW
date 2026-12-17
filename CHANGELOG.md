@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.3
 
 - `/sw lang en | fr | auto`: force the addon language regardless of the game client (saved per account; `/reload` refreshes windows already open).
 - Screenshots retaken with the English interface.

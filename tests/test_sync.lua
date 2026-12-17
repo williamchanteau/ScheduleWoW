@@ -945,8 +945,8 @@ local function InstallUIMock(c)
         function w:SetBackdrop() end
         function w:SetHighlightTexture() end
         function w:SetColorTexture() end
-        function w:SetTexture() end
-        function w:SetTexCoord() end
+        function w:SetTexture(t) self._tex = t end
+        function w:SetTexCoord(l, r, t, b) self._coords = { l, r, t, b } end
         function w:SetAtlas() end
         function w:SetAlpha() end
         function w:SetFontObject() end
@@ -1594,6 +1594,8 @@ RunTest("14. Review fixes (merge cap, stale records, ongoing resize, MAX_LEN, ev
 
     UI:Toggle()
     assert(UI.frame:IsShown(), "main window must open")
+    assert(UI.activeTab == 2, "the window opens on the Events tab (first tab)")
+    UI:SelectTab(1)
 
     -- wall-clock helpers round-trip
     local dW = DayAt(2)
@@ -1761,7 +1763,7 @@ RunTest("15. Demo mode (sample guild, no save, no traffic, clean exit)", functio
     assert(next(ns.db.guilds["ScheduleWoW Demo"] or {}) == nil, "demo store is never put in SavedVariables")
 
     -- UI renders on both tabs and the event detail pane
-    ns.UI:Refresh()
+    ns.UI:SelectTab(1)
     assert(ns.UI.grid.heatPool.used > 0, "demo guild shades the grid")
     assert(ns.UI.grid.groupPool.used > 0, "demo week shows at least one 'full group possible' band")
 
@@ -2275,6 +2277,67 @@ RunTest("21. v0.5 (multi-instance events, old-wire compat, draw over an event, s
     card._scripts.OnClick(card, "LeftButton") -- mouse-up processed after the drag ended
     assert(EventsUI.selectedEventId == nil, "late OnClick right after the drag is ignored too")
     env.GetCursorPosition = function() return 100, 100 end
+end)
+
+RunTest("22. v0.6 (Events tab first, dungeon art behind the event detail)", function()
+    Bus:Reset()
+    local c1 = CreateClient({ name = "Arthur Pendragon", class = "WARRIOR", level = 60, locale = "enUS" })
+    c1:FireEvent("GUILD_ROSTER_UPDATE")
+    Bus:FlushAll()
+    local ns = c1.ns
+
+    -- a. Every instance has art; unknown ids and custom events have none
+    for _, inst in ipairs(ns.Instances.LIST) do
+        local art = ns.Instances:GetArt(inst.id)
+        assert(art and type(art.file) == "number" and art.aspect > 1 and art.focus >= 0 and art.focus <= 1, "art for " .. inst.id)
+        assert(art.l >= 0 and art.r <= 1 and art.t >= 0 and art.b <= 1 and art.l < art.r and art.t < art.b, "art region for " .. inst.id)
+    end
+    assert(ns.Instances:GetArt("nope") == nil and ns.Instances:GetArt(nil) == nil, "no art for unknown ids")
+
+    -- b. Events tab is first and selected when the window opens
+    InstallUIMock(c1)
+    ns.db.helpSeen = true
+    local UI, EventsUI = ns.UI, ns.EventsUI
+    UI:Toggle()
+    assert(UI.activeTab == 2 and UI.eventsLeft:IsShown() and not UI.disposLeft:IsShown(), "opens on the Events tab")
+
+    -- c. Detail header shows the first instance's art, cropped without stretching; custom events hide it
+    local startTs = Bus.nowServer + 7200
+    local ev = ns:AddEvent({ instances = { "alcaz", "brd" }, startTs = startTs, endTs = startTs + 3600 })
+    UI.weekStart = ns.Theme.WeekStart(ev.startTs)
+    EventsUI:SelectEvent(ev.id)
+    local art, shade = EventsUI.detArt, EventsUI.detArtShade
+    assert(art:IsShown() and shade:IsShown() and art._tex == ns.Instances:GetArt("alcaz").file, "art of the first instance")
+    local hdr = EventsUI.detHeader
+    local cc = art._coords
+    local shown = (cc[2] - cc[1]) * 2992 / ((cc[4] - cc[3]) * 1684)
+    local want = (hdr:GetWidth() - 2) / (hdr:GetHeight() - 2)
+    assert(math.abs(shown - want) < 0.01, "crop keeps the header aspect (" .. shown .. " vs " .. want .. ")")
+    assert(cc[1] >= 0 and cc[2] <= 1 and cc[3] >= 0 and cc[4] <= 1, "crop stays inside the image")
+
+    local ony = ns:AddEvent({ instanceId = "ony", startTs = startTs, endTs = startTs + 3600 })
+    EventsUI:SelectEvent(ony.id)
+    assert(art._tex == ns.Instances:GetArt("ony").file and art._coords[2] <= 175 / 256 + 1e-9, "Onyxia crop stays in its art region")
+
+    -- off-center focus: the band follows it but never leaves the painting's region
+    local naxxArt = ns.Instances:GetArt("naxx")
+    local naxx = ns:AddEvent({ instanceId = "naxx", startTs = startTs, endTs = startTs + 3600 })
+    EventsUI:SelectEvent(naxx.id)
+    cc = art._coords
+    local mid = (cc[3] + cc[4]) / 2
+    assert(mid < naxxArt.t + (naxxArt.b - naxxArt.t) * 0.5, "band moved up toward the focus")
+    assert(cc[3] >= naxxArt.t - 1e-9 and cc[4] <= naxxArt.b + 1e-9 and cc[1] >= naxxArt.l and cc[2] <= naxxArt.r, "band inside the region")
+    for _, h in ipairs({ 66, 92, 96, 122 }) do -- every header height
+        hdr:SetHeight(h); EventsUI:LayoutHeaderArt()
+        cc = art._coords
+        shown = (cc[2] - cc[1]) * 512 / ((cc[4] - cc[3]) * 512)
+        assert(math.abs(shown - (hdr:GetWidth() - 2) / (h - 2)) < 0.01 and cc[3] >= naxxArt.t - 1e-9 and cc[4] <= naxxArt.b + 1e-9,
+            "crop at height " .. h)
+    end
+
+    local custom = ns:AddEvent({ title = "Soirée", startTs = startTs, endTs = startTs + 3600 })
+    EventsUI:SelectEvent(custom.id)
+    assert(not art:IsShown() and not shade:IsShown(), "no art for a custom event")
 end)
 
 ---------------------------------------------------------------------------

@@ -315,6 +315,22 @@ function EventsUI:CreateSidePanel(parent)
     Theme.Border(hdr, C.BORDER, 0.80)
     self.detHeader = hdr
 
+    -- Dungeon art behind the header (first instance of the event), shaded so the text stays readable
+    local art = hdr:CreateTexture(nil, "BACKGROUND", nil, 1)
+    art:SetPoint("TOPLEFT", 1, -1)
+    art:SetPoint("BOTTOMRIGHT", -1, 1)
+    art:Hide()
+    local shade = hdr:CreateTexture(nil, "BACKGROUND", nil, 2)
+    shade:SetAllPoints(art)
+    shade:SetColorTexture(1, 1, 1, 1)
+    local dark = C.BG_CARD
+    local graded = CreateColor and shade.SetGradient and pcall(shade.SetGradient, shade, "HORIZONTAL",
+        CreateColor(dark[1] * 0.5, dark[2] * 0.5, dark[3] * 0.5, 0.92), CreateColor(dark[1] * 0.5, dark[2] * 0.5, dark[3] * 0.5, 0.35))
+    if not graded then shade:SetColorTexture(dark[1] * 0.5, dark[2] * 0.5, dark[3] * 0.5, 0.70) end
+    shade:Hide()
+    self.detArt, self.detArtShade = art, shade
+    hdr:SetScript("OnSizeChanged", function() EventsUI:LayoutHeaderArt() end)
+
     local backBtn = Theme.ArrowButton(hdr, "prev", 24)
     backBtn:SetPoint("TOPLEFT", 4, -4)
     backBtn:SetScript("OnClick", function() EventsUI:SelectEvent(nil) end)
@@ -429,6 +445,44 @@ function EventsUI:CreateSidePanel(parent)
 
     self.rosterHeaderPool = Theme.Pool(function() return EventsUI:CreateRosterSectionHeader() end)
     self.rosterRowPool = Theme.Pool(function() return EventsUI:CreateRosterPlayerRow() end)
+end
+
+-- Shows the art of the event's first instance (nil: custom event or no art), cropped to the header.
+function EventsUI:SetHeaderArt(instId)
+    local spec = ns.Instances:GetArt(instId)
+    self.detArtSpec = spec
+    if not spec then
+        self.detArt:Hide()
+        self.detArtShade:Hide()
+        return
+    end
+    self.detArt:SetTexture(spec.file)
+    self.detArt:Show()
+    self.detArtShade:SetAlpha(spec.shade or 1)
+    self.detArtShade:Show()
+    self:LayoutHeaderArt()
+end
+
+-- Crops the art region to the current header size (no stretching), around the art's focus point.
+function EventsUI:LayoutHeaderArt()
+    local spec = self.detArtSpec
+    if not spec then return end
+    local w, h = self.detHeader:GetWidth() - 2, self.detHeader:GetHeight() - 2
+    if not w or not h or w <= 0 or h <= 0 then return end
+    local l, r, t, b = spec.l, spec.r, spec.t, spec.b
+    local target = w / h
+    if target > spec.aspect then
+        -- wider than the art: keep a horizontal band, centered on the focus but inside the region
+        local keep = (b - t) * spec.aspect / target
+        local mid = t + (b - t) * (spec.focus or 0.5)
+        mid = math.max(t + keep / 2, math.min(b - keep / 2, mid))
+        t, b = mid - keep / 2, mid + keep / 2
+    else
+        local keep = (r - l) * target / spec.aspect -- narrower: keep a centered vertical band
+        local mid = l + (r - l) * 0.5
+        l, r = mid - keep / 2, mid + keep / 2
+    end
+    self.detArt:SetTexCoord(l, r, t, b)
 end
 
 function EventsUI:CreateOverviewRow()
@@ -780,6 +834,7 @@ function EventsUI:RenderEventDetail(ev)
 
     local isAuthor = (ev.author == ns.me)
     self.detHeader:SetHeight(66 + (self.detNote:IsShown() and 30 or 0) + (isAuthor and 26 or 0))
+    self:SetHeaderArt(instIds[1])
     self.detEditBtn:SetShown(isAuthor)
     self.detDelBtn:SetShown(isAuthor)
 

@@ -376,11 +376,12 @@ function UI:Create()
     tabSep:SetPoint("TOPLEFT", f, "TOPLEFT", Theme.PAD_X, tabBarY)
     tabSep:SetPoint("TOPRIGHT", f, "TOPRIGHT", -Theme.PAD_X, tabBarY)
 
+    -- Indexes stay 1 = Availability, 2 = Events; only the display order puts Events first.
     self.tabs = {}
-    local tab1 = Theme.CreateTopTab(f, "ScheduleWoWTab1", L.TAB_DISPOS, 1, function(i) UI:SelectTab(i) end)
-    tab1:SetPoint("BOTTOMLEFT", f, "TOPLEFT", 68, tabBarY)
     local tab2 = Theme.CreateTopTab(f, "ScheduleWoWTab2", L.TAB_EVENTS, 2, function(i) UI:SelectTab(i) end)
-    tab2:SetPoint("BOTTOMLEFT", tab1, "BOTTOMRIGHT", 4, 0)
+    tab2:SetPoint("BOTTOMLEFT", f, "TOPLEFT", 68, tabBarY)
+    local tab1 = Theme.CreateTopTab(f, "ScheduleWoWTab1", L.TAB_DISPOS, 1, function(i) UI:SelectTab(i) end)
+    tab1:SetPoint("BOTTOMLEFT", tab2, "BOTTOMRIGHT", 4, 0)
     self.tabs[1], self.tabs[2] = tab1, tab2
 
     -- "+ New Event" (Events tab)
@@ -630,7 +631,7 @@ function UI:Create()
         if UI.toast then UI.toast:Hide() end
     end)
 
-    self:SelectTab(1)
+    self:SelectTab(self.eventsLeft and 2 or 1) -- Events is the first tab
 end
 
 function UI:UpdateSyncIndicator()

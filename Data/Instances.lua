@@ -71,6 +71,48 @@ end
 Instances.LIST = LIST
 Instances.BY_ID = BY_ID
 
+---------------------------------------------------------------------------
+-- Background art (event detail header). File IDs that ship with the WoW Forever client:
+-- the 16:9 loading screens of the Forever instances, the Encounter Journal lore paintings of the
+-- Vanilla ones (their old loading screens carry a logo and a frame; the group finder backgrounds
+-- are too dark once shaded).
+---------------------------------------------------------------------------
+local ART_LOADSCREEN = { -- 16:9
+    ht = 7963781, rol = 7963782, exc = 7963777, dal = 7963775, dc = 7963741, krol = 7963780,
+    alcaz = 7963734, bmh = 7963784, st_f = 7963783, bd = 7963774, hyjal = 7963778,
+}
+local ART_LORE = { -- Interface\EncounterJournal\UI-EJ-LOREBG-*: 390x336 painting in a 512x512 file
+    rfc = 608250, dm = 526404, wc = 608313, sfk = 526410, stock = 608262, bfd = 608234, gnom = 608241,
+    rfk = 608252, sm = 608253, rfd = 608251, ulda = 608264, zf = 608267, mara = 608248, st = 608256,
+    brd = 608235, lbrs = 608236, ubrs = 1041990, strat = 608255, dml = 608239, scholo = 608254,
+    mc = 1396505, bwl = 1396499, zg = 526416, aq20 = 1396510, aq40 = 1396512, naxx = 1396506,
+}
+-- Vertical focus of the visible band inside each painting (0 = top, 1 = bottom; default 0.5),
+-- picked by eye so the subject stays in view.
+local FOCUS = {
+    ht = 0.45, dal = 0.45, dc = 0.45, bmh = 0.45, dm = 0.45, wc = 0.45, stock = 0.4, bfd = 0.45,
+    gnom = 0.4, rfk = 0.55, rfd = 0.4, ulda = 0.4, zf = 0.45, mara = 0.2, brd = 0.4, lbrs = 0.35,
+    ubrs = 0.2, strat = 0.4, scholo = 0.4, mc = 0.55, bwl = 0.4, zg = 0.45, aq20 = 0.45, aq40 = 0.4,
+    naxx = 0.25,
+}
+local ART = {}
+local function Region(file, texW, texH, l, r, t, b, shade)
+    return { file = file, aspect = ((r - l) * texW) / ((b - t) * texH), l = l, r = r, t = t, b = b, shade = shade }
+end
+for id, file in pairs(ART_LOADSCREEN) do ART[id] = Region(file, 2992, 1684, 0, 1, 0, 1) end
+-- Lore paintings: inset to leave out their torn-paper frame
+for id, file in pairs(ART_LORE) do ART[id] = Region(file, 512, 512, 0.043, 0.690, 0.076, 0.573, 0.6) end
+-- Onyxia has neither: Encounter Journal button (UI-EJ-DUNGEONBUTTON-Onyxia, 175x95 in a 256x128 file,
+-- inset past its rounded corners)
+ART.ony = Region(1396589, 256, 128, 0.02, 0.663, 0.022, 0.72, 0.6)
+for id, spec in pairs(ART) do spec.focus = FOCUS[id] or 0.5 end
+
+-- { file, aspect, l, r, t, b, focus [, shade] } (aspect of the l..r / t..b region; shade = opacity
+-- of the text shade, 1 by default), or nil
+function Instances:GetArt(id)
+    return id and ART[id] or nil
+end
+
 local function IsFrench(locale)
     local loc = locale or ns.locale or (GetLocale and GetLocale()) or "enUS"
     return loc == "frFR"

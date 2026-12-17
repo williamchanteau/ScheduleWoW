@@ -86,6 +86,8 @@ ns.MAX_RSVPS_PER_PLAYER = 200
 ns.MAX_CUSTOM_TEXT = 40
 ns.MAX_TITLE_LEN = 40
 ns.MAX_NOTE_LEN = 100
+-- Instances one event can offer ("Thanes or Ruins, depending on who comes").
+ns.MAX_EVENT_INSTANCES = 4
 
 local VALID_RSVP_STATUS = { yes = true, maybe = true, no = true }
 
@@ -326,10 +328,57 @@ function ns.ParseRSVPId(id)
     return eventId, player
 end
 
+-- An event stores its first instance in `instanceId` (the only one older versions know) and the
+-- other choices in `extraInstances`. Returns a clean extras list: known ids of the same type as
+-- the primary, no duplicates, primary excluded, order kept, capped to MAX_EVENT_INSTANCES - 1.
+function ns.NormalizeExtraInstances(primary, extras)
+    local out = {}
+    local first = ns.Instances:Get(primary)
+    if not first or type(extras) ~= "table" then return out end
+    local seen = { [primary] = true }
+    for _, id in ipairs(extras) do
+        local inst = type(id) == "string" and ns.Instances:Get(id)
+        if inst and inst.type == first.type and not seen[id] then
+            seen[id] = true
+            out[#out + 1] = id
+            if #out >= ns.MAX_EVENT_INSTANCES - 1 then break end
+        end
+    end
+    return out
+end
+
+-- Every instance offered by the event, primary first (empty for a custom event).
+function ns.GetEventInstances(ev)
+    local list = {}
+    if not ev or not ev.instanceId or ev.instanceId == "" then return list end
+    list[1] = ev.instanceId
+    for _, id in ipairs(ev.extraInstances or {}) do
+        list[#list + 1] = id
+    end
+    return list
+end
+
+-- Splits an ordered instance list into (primary, extras); "" and {} when empty or invalid.
+local function SplitInstanceList(ids)
+    if type(ids) ~= "table" then return "", {} end
+    for i, id in ipairs(ids) do
+        if type(id) == "string" and ns.Instances:IsValidId(id) then
+            local rest = {}
+            for j = i + 1, #ids do rest[#rest + 1] = ids[j] end
+            return id, ns.NormalizeExtraInstances(id, rest)
+        end
+    end
+    return "", {}
+end
+
 function ns.GetEventTitle(ev)
     if not ev then return "" end
     if ev.instanceId and ev.instanceId ~= "" then
-        return ns.Instances:GetName(ev.instanceId)
+        local names = {}
+        for i, id in ipairs(ns.GetEventInstances(ev)) do
+            names[i] = ns.Instances:GetName(id)
+        end
+        return table.concat(names, " / ")
     end
     return ev.title or ""
 end
@@ -596,6 +645,17 @@ function ns:ApplyEvent(ev, sender, isRelay)
     local cur = events[ev.id]
     if cur then
         if cur.author ~= ev.author then return false, "author mismatch" end
+        -- Same revision relayed by a v0.4 client loses the extra instances (it only knows
+        -- 12 fields): a complete copy of that exact revision may fill them back in.
+        if cur.rev == ev.rev and not cur.deleted and not ev.deleted
+            and #(cur.extraInstances or {}) == 0 and cur.instanceId == ev.instanceId
+            and cur.startTs == ev.startTs and cur.endTs == ev.endTs then
+            local extras = ns.NormalizeExtraInstances(cur.instanceId, ev.extraInstances)
+            if #extras > 0 then
+                cur.extraInstances = extras
+                return true
+            end
+        end
         if cur.rev >= ev.rev then return false, "already up to date" end
     elseif OverQuota(events, "author", ev.author, ns.MAX_EVENTS_PER_AUTHOR) then
         return false, "author quota reached"
@@ -604,6 +664,7 @@ function ns:ApplyEvent(ev, sender, isRelay)
     ev.class = type(ev.class) == "string" and ev.class:upper() or ""
     ev.level = tonumber(ev.level) or 0
     ev.instanceId = type(ev.instanceId) == "string" and ev.instanceId or ""
+    ev.extraInstances = ns.NormalizeExtraInstances(ev.instanceId, ev.extraInstances)
     ev.title = ns.SanitizeText(ev.title, ns.MAX_TITLE_LEN)
     ev.note = ns.SanitizeText(ev.note, ns.MAX_NOTE_LEN)
     ev.deleted = ev.deleted and true or false
@@ -899,9 +960,16 @@ function ns:AddEvent(opts)
         return nil
     end
     opts = opts or {}
-    local instanceId = type(opts.instanceId) == "string" and opts.instanceId or ""
-    if instanceId ~= "" and not ns.Instances:IsValidId(instanceId) then
-        instanceId = ""
+    -- opts.instances = ordered list of instance ids, or opts.instanceId for a single one.
+    local instanceId, extraInstances
+    if opts.instances ~= nil then
+        instanceId, extraInstances = SplitInstanceList(opts.instances)
+    else
+        instanceId = type(opts.instanceId) == "string" and opts.instanceId or ""
+        if instanceId ~= "" and not ns.Instances:IsValidId(instanceId) then
+            instanceId = ""
+        end
+        extraInstances = {}
     end
     local title = ns.SanitizeText(opts.title, ns.MAX_TITLE_LEN)
     if instanceId == "" and title == "" then
@@ -936,6 +1004,7 @@ function ns:AddEvent(opts)
         class = classToken,
         level = level,
         instanceId = instanceId,
+        extraInstances = extraInstances,
         title = instanceId == "" and title or "",
         startTs = startTs,
         endTs = endTs,
@@ -961,9 +1030,18 @@ function ns:UpdateEvent(evOrId, opts)
     end
 
     opts = opts or {}
-    local instanceId = opts.instanceId ~= nil and tostring(opts.instanceId) or ev.instanceId
-    if instanceId ~= "" and not ns.Instances:IsValidId(instanceId) then
-        instanceId = ""
+    local instanceId, extraInstances
+    if opts.instances ~= nil then
+        instanceId, extraInstances = SplitInstanceList(opts.instances)
+    elseif opts.instanceId ~= nil then
+        instanceId = tostring(opts.instanceId)
+        if instanceId ~= "" and not ns.Instances:IsValidId(instanceId) then
+            instanceId = ""
+        end
+        extraInstances = {}
+    else
+        instanceId = ev.instanceId
+        extraInstances = ns.NormalizeExtraInstances(instanceId, ev.extraInstances)
     end
     local title = opts.title ~= nil and ns.SanitizeText(opts.title, ns.MAX_TITLE_LEN) or ev.title
     if instanceId == "" and title == "" then
@@ -993,6 +1071,7 @@ function ns:UpdateEvent(evOrId, opts)
 
     local classToken, level = ns.GetPlayerMeta()
     ev.instanceId = instanceId
+    ev.extraInstances = extraInstances
     ev.title = instanceId == "" and title or ""
     ev.startTs = startTs
     ev.endTs = endTs
@@ -1779,6 +1858,10 @@ if SlashCmdList then
         end
         if msg == "status" then
             ns:PrintStatus()
+            return
+        end
+        if msg == "help" or msg == "guide" then
+            if ns.UI and ns.UI.OpenHelp then ns.UI:OpenHelp() end
             return
         end
         local langArg = msg:match("^lang%s*(.*)$")

@@ -38,6 +38,7 @@ local TEXT = {
         meeting = "Guild meeting",
         meetingNote = "Loot rules & next raids",
         leveling = "Leveling party",
+        multiNote = "We pick the dungeon on the spot",
     },
     frFR = {
         notes = { "Discord OK", "Farm pré-raid", "Cherche tank", "Reroll bienvenu" },
@@ -46,6 +47,7 @@ local TEXT = {
         meeting = "Réunion de guilde",
         meetingNote = "Règles de loot & prochains raids",
         leveling = "Soirée leveling",
+        multiNote = "On choisit le donjon sur place",
     },
 }
 
@@ -133,12 +135,13 @@ local function BuildStore()
     AddSlot(mine, Theme.AddDays(today, 2), 19 * 60 + 30, 22 * 60 + 30, DUNG, { "bmh" }, "Discord OK")
     AddSlot(mine, Theme.AddDays(today, 5), 14 * 60, 18 * 60, EXP + DUNG, {}, "")
 
-    local function AddEvent(author, day, startMin, endMin, instanceId, title, note)
+    local function AddEvent(author, day, startMin, endMin, instanceId, title, note, extraInstances)
         local r = NextRev()
         local id = author.name .. "@" .. r
         store.events[id] = {
             id = id, author = author.name, class = author.class, level = author.level,
             instanceId = instanceId or "", title = instanceId and "" or title,
+            extraInstances = ns.NormalizeExtraInstances(instanceId, extraInstances),
             startTs = ns.WallClock(day, startMin), endTs = ns.WallClock(day, endMin),
             note = note or "", rev = r, deleted = false, updatedAt = r,
         }
@@ -179,6 +182,13 @@ local function BuildStore()
     RSVP(dung, P.Liora, "yes", HEAL)
     RSVP(dung, P.Fennick, "yes", DPS)
     RSVP(dung, P.Kaela, "maybe", DPS)
+
+    -- Same evening, at the same time: a second group with a choice of dungeons.
+    local multi = AddEvent(P.Gareth, Theme.AddDays(today, 2), 21 * 60, 23 * 60 + 30, "brd", nil, text.multiNote, { "lbrs", "st_f" })
+    RSVP(multi, P.Gareth, "yes", DPS)
+    RSVP(multi, P.Elowen, "yes", TANK + HEAL)
+    RSVP(multi, P.Dorrin, "yes", HEAL + DPS)
+    RSVP(multi, P.Caelum, "maybe", DPS)
 
     -- Later this week / next week.
     local meeting = AddEvent(P.Dorrin, Theme.AddDays(today, 3), 19 * 60, 20 * 60, nil, text.meeting, text.meetingNote)

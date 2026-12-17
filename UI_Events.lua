@@ -35,9 +35,14 @@ local function StatusText(status, iconSize)
     return (icon ~= "" and (icon .. " ") or "") .. Theme.Color(s.hex, L[s.label])
 end
 
+-- Group size of the event (largest of its instances), nil for a custom event.
 local function EventSize(ev)
-    local inst = ns.Instances:Get(ev.instanceId)
-    return inst and inst.size or nil
+    local size
+    for _, id in ipairs(ns.GetEventInstances(ev)) do
+        local inst = ns.Instances:Get(id)
+        if inst and (not size or inst.size > size) then size = inst.size end
+    end
+    return size
 end
 
 ---------------------------------------------------------------------------
@@ -147,8 +152,16 @@ function EventsUI:CreateEventCard()
     card.fill:SetPoint("BOTTOMLEFT", 5, 2)
 
     card:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+    -- Dragging from a card draws a new event over the same hours (events can overlap);
+    -- a plain click still selects it.
+    card:SetScript("OnMouseDown", function(selfCard, button)
+        if button == "LeftButton" and selfCard.col then
+            EventsUI.grid:BeginCreate(selfCard.col, nil, selfCard)
+        end
+    end)
     card:SetScript("OnClick", function(selfCard, button)
         if not selfCard.ev then return end
+        if button == "LeftButton" and EventsUI.grid:IsCreateDragging(selfCard) then return end
         if button == "RightButton" then
             EventsUI:OpenQuickMenu(selfCard)
         else
@@ -311,6 +324,19 @@ function EventsUI:CreateSidePanel(parent)
     self.detTitle:SetWidth(SIDE_W - 60)
     self.detTitle:SetJustifyH("LEFT")
     self.detTitle:SetWordWrap(false)
+
+    -- Several instances can make the title too long: hovering it shows the full list.
+    local titleHover = CreateFrame("Frame", nil, hdr)
+    titleHover:SetAllPoints(self.detTitle)
+    titleHover:EnableMouse(true)
+    titleHover:SetScript("OnEnter", function(selfH)
+        if not EventsUI.detTitleFull then return end
+        GameTooltip:SetOwner(selfH, "ANCHOR_NONE")
+        GameTooltip:SetPoint("TOPLEFT", selfH, "BOTTOMLEFT", -4, -2)
+        GameTooltip:AddLine(EventsUI.detTitleFull, 1, 0.82, 0, true)
+        GameTooltip:Show()
+    end)
+    titleHover:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
     self.detWhen = Theme.Font(hdr, "GameFontHighlightSmall")
     self.detWhen:SetPoint("TOPLEFT", 8, -30)
@@ -615,6 +641,7 @@ function EventsUI:RenderGrid()
 
             local card = Theme.Acquire(self.cardPool)
             card.ev = ev
+            card.col = col
             card:ClearAllPoints()
             card:SetPoint("TOPLEFT", col, "TOPLEFT", xOff, -y0)
             card:SetSize(laneW, h)
@@ -728,16 +755,19 @@ end
 
 function EventsUI:RenderEventDetail(ev)
     local roster = self:Roster(ev.id)
-    local inst = ns.Instances:Get(ev.instanceId)
+    local size = EventSize(ev)
+    local instIds = ns.GetEventInstances(ev)
 
     local titleStr = ns.GetEventTitle(ev)
-    if inst then
-        titleStr = titleStr .. " " .. Theme.Color("MUTED", "(" .. string.format(L.PLAYERS_SHORT, inst.size) .. ")")
-        if inst.forever then
+    if size then
+        titleStr = titleStr .. " " .. Theme.Color("MUTED", "(" .. string.format(L.PLAYERS_SHORT, size) .. ")")
+        local inst = #instIds == 1 and ns.Instances:Get(instIds[1])
+        if inst and inst.forever then
             titleStr = titleStr .. " " .. Theme.Color("CYAN", "[" .. L.FOREVER_TAG .. "]")
         end
     end
     self.detTitle:SetText(titleStr)
+    self.detTitleFull = (#instIds > 1) and ns.GetEventTitle(ev) or nil
     self.detWhen:SetText(Theme.LongDate(ev.startTs) .. ", " .. Theme.HM(ev.startTs) .. " - " .. Theme.HM(ev.endTs))
     self.detAuthor:SetText(string.format(L.EVENT_ORGANIZER, ns.FormatPlayerName(ev.author, ev.class, ev.level)))
     if ev.note and ev.note ~= "" then
@@ -767,7 +797,7 @@ function EventsUI:RenderEventDetail(ev)
     Theme.SetChipActive(self.btnNo,    myStatus == "no",    C.STATUS_NO_BD,    C.STATUS_NO_BG)
 
     local countsLine = string.format(L.ROSTER_COUNTS, #roster.yes, #roster.maybe, #roster.no)
-    if inst then countsLine = countsLine .. "   " .. Theme.Color("GOLD", #roster.yes .. "/" .. inst.size) end
+    if size then countsLine = countsLine .. "   " .. Theme.Color("GOLD", #roster.yes .. "/" .. size) end
     self.rosterCountsText:SetText(countsLine)
     self.inviteAllBtn:SetEnabled(#roster.yes > 0)
 
@@ -854,7 +884,7 @@ function EventsUI:CreateModal()
     m:ClearAllPoints()
     m:SetPoint("TOPRIGHT", self.ui.frame, "TOPRIGHT", -8, -26)
     m.mode = "raid"          -- "raid" | "dungeon" | "custom"
-    m.selectedInstId = "bd"
+    m.selectedInsts = { "bd" } -- ordered: the first pick is the event's main instance
     m.dayTs = Theme.DayStart(Theme.Now())
     m.startMin = 20 * 60 + 30
     m.endMin = 23 * 60
@@ -862,6 +892,11 @@ function EventsUI:CreateModal()
     local typeLbl = Theme.Font(m, "GameFontNormal", C.GOLD)
     typeLbl:SetPoint("TOPLEFT", 18, -34)
     typeLbl:SetText(L.EVENT_INSTANCE)
+
+    m.multiHint = Theme.Font(m, "GameFontDisableSmall")
+    m.multiHint:SetPoint("TOPRIGHT", -20, -36)
+    m.multiHint:SetJustifyH("RIGHT")
+    m.multiHint:SetText(string.format(L.EVENT_MULTI_HINT, ns.MAX_EVENT_INSTANCES))
 
     m.modeBtns = {}
     local modes = {
@@ -1021,6 +1056,7 @@ function EventsUI:RefreshModalMode()
     if m.mode == "custom" then
         m:SetHeight(380)
         m.instInset:Hide()
+        m.multiHint:Hide()
         m.titleBox:Show()
         m.titleHint:Show()
         return
@@ -1030,15 +1066,26 @@ function EventsUI:RefreshModalMode()
     m.titleBox:Hide()
     m.titleHint:Hide()
     m.instInset:Show()
+    m.multiHint:Show()
 
     Theme.ReleaseAll(m.instHeaderPool)
     Theme.ReleaseAll(m.instBtnPool)
 
     local list = ns.Instances:GetByType(m.mode)
-    local curInst = ns.Instances:Get(m.selectedInstId)
-    if not curInst or curInst.type ~= m.mode then
-        m.selectedInstId = list[1] and list[1].id or ""
+    -- Keep only the picks of the current type; default to the first instance of the list.
+    local kept, selectedSet = {}, {}
+    for _, id in ipairs(m.selectedInsts or {}) do
+        local inst = ns.Instances:Get(id)
+        if inst and inst.type == m.mode and not selectedSet[id] then
+            kept[#kept + 1] = id
+            selectedSet[id] = true
+        end
     end
+    if #kept == 0 and list[1] then
+        kept[1] = list[1].id
+        selectedSet[list[1].id] = true
+    end
+    m.selectedInsts = kept
 
     local y = 4
     local upcomingShown = false
@@ -1061,22 +1108,43 @@ function EventsUI:RefreshModalMode()
             and string.format(" (%s)", ns.Instances:GetLevelText(inst))
             or string.format(" (%s)", string.format(L.PLAYERS_SHORT, inst.size))
         local badge = inst.forever and (" " .. Theme.Color("CYAN", "[" .. L.FOREVER_TAG .. "]")) or ""
-        local isSelected = (inst.id == m.selectedInstId)
-        local mark = isSelected and (Theme.Icon(Theme.ICON.CHECK, 14) .. " ") or ""
-        b.txt:SetText(mark .. Theme.Color(inst.upcoming and "DIM" or "WHITE", name) .. Theme.Color("MUTED", meta) .. badge)
+        local isSelected = selectedSet[inst.id] == true
+        local mark = isSelected and Theme.Icon(Theme.ICON.CHECK, 14)
+            or "|TInterface\\Buttons\\UI-CheckBox-Up:14:14|t"
+        b.txt:SetText(mark .. " " .. Theme.Color(inst.upcoming and "DIM" or "WHITE", name) .. Theme.Color("MUTED", meta) .. badge)
         Theme.SetChipActive(b, isSelected, C.BORDER_GOLD, C.SELECTED_BG)
         if not isSelected then b.txt:SetTextColor(1, 1, 1) end
 
         b:SetScript("OnClick", function()
-            m.selectedInstId = inst.id
-            Theme.ClearDialogError(m)
-            EventsUI:RefreshModalMode()
+            EventsUI:ToggleModalInstance(inst.id)
         end)
         y = y + 24
     end
 
     m.instContent:SetHeight(math.max(10, y))
     m.instUpdateThumb()
+end
+
+-- Checks / unchecks an instance. The last one can't be unchecked (an event needs a title).
+function EventsUI:ToggleModalInstance(id)
+    local m = self.modal
+    if not m then return end
+    Theme.ClearDialogError(m)
+    local sel = m.selectedInsts or {}
+    for i, cur in ipairs(sel) do
+        if cur == id then
+            if #sel > 1 then table.remove(sel, i) end
+            self:RefreshModalMode()
+            return
+        end
+    end
+    if #sel >= ns.MAX_EVENT_INSTANCES then
+        Theme.DialogError(m, string.format(L.EVENT_MAX_INSTANCES, ns.MAX_EVENT_INSTANCES))
+        return
+    end
+    sel[#sel + 1] = id
+    m.selectedInsts = sel
+    self:RefreshModalMode()
 end
 
 function EventsUI:RefreshModalPickers()
@@ -1122,7 +1190,7 @@ function EventsUI:OpenCreateModal(prefillStart, prefillEnd)
     end
 
     m.mode = "raid"
-    m.selectedInstId = "bd"
+    m.selectedInsts = { "bd" }
     m.titleBox:SetText("")
     m.noteBox:SetText("")
     self:RefreshModalMode()
@@ -1149,11 +1217,11 @@ function EventsUI:OpenEditModal(ev)
     local inst = ns.Instances:Get(ev.instanceId)
     if inst then
         m.mode = inst.type
-        m.selectedInstId = inst.id
+        m.selectedInsts = ns.GetEventInstances(ev)
         m.titleBox:SetText("")
     else
         m.mode = "custom"
-        m.selectedInstId = ""
+        m.selectedInsts = {}
         m.titleBox:SetText(ev.title or "")
     end
     m.noteBox:SetText(ev.note or "")
@@ -1184,8 +1252,17 @@ function EventsUI:SubmitModal()
         return
     end
 
+    local instances = {}
+    if m.mode ~= "custom" then
+        for i, id in ipairs(m.selectedInsts or {}) do instances[i] = id end
+        if #instances == 0 then
+            Theme.DialogError(m, L.EVENT_NO_TITLE)
+            return
+        end
+    end
+
     local opts = {
-        instanceId = m.mode == "custom" and "" or m.selectedInstId,
+        instances = instances,
         title = title,
         startTs = startTs,
         endTs = endTs,

@@ -208,6 +208,8 @@ local function EncodeEvent(ev)
         Esc(ev.note or ""),
         ev.deleted and "1" or "0",
         ToB36(updDelta),
+        -- v0.5: extra instances. Older versions only read 12 fields and keep the first instance.
+        table.concat(ev.extraInstances or {}, ","),
     }, "^")
 end
 
@@ -229,12 +231,20 @@ local function DecodeEvent(str)
     if not (author and author ~= "" and eid and rev and level and startTs and dur) then
         return nil
     end
+    local extraInstances = {}
+    if f[13] and f[13] ~= "" then
+        for id in f[13]:gmatch("[^,]+") do
+            extraInstances[#extraInstances + 1] = id
+            if #extraInstances >= 8 then break end -- ApplyEvent validates and caps further
+        end
+    end
     return {
         id = author .. "@" .. eid,
         author = author,
         class = classToken,
         level = level,
         instanceId = instanceId,
+        extraInstances = extraInstances,
         title = title,
         startTs = startTs,
         endTs = startTs + dur,

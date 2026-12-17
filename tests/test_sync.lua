@@ -999,6 +999,7 @@ local function InstallUIMock(c)
         function w:GetLeft() return 100 end
         function w:GetPoint() return "CENTER", nil, "CENTER", 0, 0 end
         function w:GetStringWidth() return #self._text * 5 end
+        function w:GetStringHeight() return 12 * math.max(1, math.ceil(#self._text * 5 / math.max(1, self._w or 200))) end
         function w:SetNormalTexture() end
         function w:SetPushedTexture() end
         function w:SetDisabledTexture() end
@@ -1375,6 +1376,7 @@ RunTest("13. v0.3 UX (esc stack, coalesced refresh, slot time edit, drag resize,
     local function DayAt(n) return Theme.AddDays(Theme.DayStart(Bus.nowServer), n) end
 
     -- a. Esc stack: only the topmost window is in UISpecialFrames
+    ns.db.helpSeen = true -- returning user: the first-launch guide is covered by test 21
     UI:Toggle()
     assert(UI.frame:IsShown(), "main window must open")
     assert(InEsc("ScheduleWoWFrame"), "main window must be Esc-closable")
@@ -2101,6 +2103,178 @@ RunTest("20. Language override (/sw lang en | fr | auto, saved across sessions)"
     local c3 = CreateClient({ name = "Vex Ombrelame", class = "ROGUE", level = 60, locale = "enUS",
         initialDB = { locale = "bogus" } })
     assert(c3.ns.locale == "enUS" and c3.ns.db.locale == nil, "a corrupt saved value is dropped")
+end)
+
+---------------------------------------------------------------------------
+-- TEST 21: v0.5 (several instances per event, older-version wire compatibility,
+-- drawing an event over another one, "Signed up" wording, quick guide)
+---------------------------------------------------------------------------
+RunTest("21. v0.5 (multi-instance events, old-wire compat, draw over an event, sign-up wording, guide)", function()
+    Bus:Reset()
+    local c1 = CreateClient({ name = "Arthur Pendragon", class = "WARRIOR", level = 60, locale = "enUS" })
+    local c2 = CreateClient({ name = "Claire Lumiere", class = "PRIEST", level = 60, locale = "frFR" })
+    for _, c in ipairs({ c1, c2 }) do c:FireEvent("GUILD_ROSTER_UPDATE") end
+    Bus:FlushAll()
+    local ns = c1.ns
+    local startTs = Bus.nowServer + 7200
+
+    -- a. Several instances: first pick is the main one, the rest replicate as extras
+    local ev = ns:AddEvent({ instances = { "brd", "lbrs", "st_f" }, startTs = startTs, endTs = startTs + 7200 })
+    assert(ev and ev.instanceId == "brd", "first pick is the main instance")
+    assert(#ev.extraInstances == 2 and ev.extraInstances[1] == "lbrs" and ev.extraInstances[2] == "st_f", "extras kept in order")
+    assert(ns.GetEventTitle(ev) == "Blackrock Depths / Lower Blackrock Spire / Shaper's Terrace", "title lists every instance")
+    Bus:FlushAll()
+    local ev2 = c2.ns:Events()[ev.id]
+    assert(ev2 and ev2.instanceId == "brd" and #ev2.extraInstances == 2 and ev2.extraInstances[2] == "st_f",
+        "extras must replicate")
+
+    -- b. Wire: the first 12 fields are exactly the old format (main instance in field 6),
+    -- extras ride in a 13th field that v0.4 clients ignore (they only check #f >= 12).
+    local frame
+    for _, p in ipairs(Bus.allSentPackets) do
+        if p.msg:find("^2V~") and p.msg:find("Arthur Pendragon^", 1, true) then frame = p.msg end
+    end
+    assert(frame, "event frame must be sent")
+    local fields = {}
+    for fld in (frame:sub(4) .. "^"):gmatch("([^%^]*)%^") do fields[#fields + 1] = fld end
+    assert(#fields == 13 and fields[6] == "brd" and fields[13] == "lbrs,st_f",
+        "13 fields, main instance in field 6, extras in field 13 (got " .. #fields .. ")")
+
+    -- c. A 12-field frame (v0.4 sender) is still accepted, with no extras
+    local old = ns:AddEvent({ instanceId = "bmh", startTs = startTs, endTs = startTs + 3600 })
+    local _, oldEid = ns.ParseOwnedId(old.id)
+    local function toB36(n)
+        local chars, out = "0123456789abcdefghijklmnopqrstuvwxyz", ""
+        repeat out = chars:sub(n % 36 + 1, n % 36 + 1) .. out; n = math.floor(n / 36) until n == 0
+        return out
+    end
+    local oldFrame = "2V~" .. table.concat({ "Arthur Pendragon", toB36(oldEid), toB36(old.rev + 1), "WA", "60", "bmh", "",
+        toB36(startTs), toB36(3600), "v04", "0", "0" }, "^")
+    Bus:FlushAll()
+    c2.ns.Comm:OnMessage(c2.ns.PREFIX, oldFrame, "GUILD", "Arthur Pendragon-ForeverRealm")
+    local got = c2.ns:Events()[old.id]
+    assert(got and got.note == "v04" and got.instanceId == "bmh" and #got.extraInstances == 0, "v0.4 frame accepted")
+
+    -- c2. The same revision relayed by a v0.4 client first (12 fields), then the complete copy:
+    -- the extras are filled back in instead of being refused as "already up to date".
+    local relayed = ns:AddEvent({ instances = { "brd", "ubrs" }, startTs = startTs, endTs = startTs + 3600 })
+    local ok = c2.ns:ApplyEvent({ id = relayed.id, author = "Arthur Pendragon", class = "WARRIOR", level = 60,
+        instanceId = "brd", title = "", startTs = startTs, endTs = startTs + 3600, note = "",
+        rev = relayed.rev, deleted = false, updatedAt = relayed.rev }, "Vex Ombrelame", true)
+    assert(ok and #c2.ns:Events()[relayed.id].extraInstances == 0, "stripped relay stored first")
+    Bus:FlushAll()
+    assert(#c2.ns:Events()[relayed.id].extraInstances == 1, "complete copy of the same rev fills the extras back in")
+
+    -- d. Validation: unknown ids, other types, duplicates dropped; capped to MAX_EVENT_INSTANCES
+    local mixed = ns:AddEvent({ instances = { "nope", "brd", "hyjal", "brd", "lbrs", "ubrs", "st_f", "bmh" },
+        startTs = startTs, endTs = startTs + 3600 })
+    assert(mixed.instanceId == "brd", "first valid id becomes the main one")
+    assert(#ns.GetEventInstances(mixed) == ns.MAX_EVENT_INSTANCES, "capped to " .. ns.MAX_EVENT_INSTANCES)
+    for _, id in ipairs(mixed.extraInstances) do
+        assert(id ~= "hyjal" and id ~= "brd", "raid and duplicate dropped")
+    end
+
+    -- e. Edits: a note-only edit keeps the extras, an explicit list replaces them, custom clears them
+    ns:UpdateEvent(ev.id, { note = "x" })
+    assert(#ev.extraInstances == 2, "note edit keeps extras")
+    ns:UpdateEvent(ev.id, { instances = { "lbrs" } })
+    assert(ev.instanceId == "lbrs" and #ev.extraInstances == 0, "explicit list replaces")
+    ns:UpdateEvent(ev.id, { instances = {}, title = "Soirée" })
+    assert(ev.instanceId == "" and #ev.extraInstances == 0 and ns.GetEventTitle(ev) == "Soirée", "custom clears")
+    Bus:FlushAll()
+    assert(c2.ns:Events()[ev.id].instanceId == "" and c2.ns.GetEventTitle(c2.ns:Events()[ev.id]) == "Soirée", "edit synced")
+
+    -- f. Wording: Present -> Signed up / Inscrit
+    assert(ns.L.STATUS_YES == "Signed up" and ns.L.INVITE_ALL == "Invite all signed up", "EN wording")
+    assert(c2.ns.L.STATUS_YES == "Inscrit" and c2.ns.L.INVITE_ALL == "Inviter tous les inscrits", "FR wording")
+
+    -- g. Guide: opens once on first launch, on top of the Esc stack; /sw help reopens it
+    InstallUIMock(c1)
+    local UI, EventsUI, env = ns.UI, ns.EventsUI, c1.env
+    assert(not ns.db.helpSeen, "fresh account has not seen the guide")
+    UI:Toggle()
+    assert(UI.helpDialog and UI.helpDialog:IsShown(), "guide opens on first launch")
+    assert(ns.db.helpSeen, "guide marked as seen")
+    assert(UI.helpDialog:GetHeight() >= 300, "guide sized to its text")
+    UI.helpDialog:Hide()
+    UI:Toggle(); UI:Toggle()
+    assert(not UI.helpDialog:IsShown(), "guide is not shown again")
+    env.SlashCmdList.SCHEDULEWOW("help")
+    assert(UI.helpDialog:IsShown(), "/sw help reopens it")
+    UI.helpDialog.demoBtn._scripts.OnClick()
+    assert(ns.Demo:IsActive() and not UI.helpDialog:IsShown(), "demo button starts the demo")
+    ns.Demo:Stop()
+
+    -- h. Modal: check several dungeons, cap, the last one can't be unchecked
+    UI:SelectTab(2)
+    EventsUI:OpenCreateModal()
+    local m = EventsUI.modal
+    m.mode = "dungeon"
+    m.selectedInsts = {}
+    EventsUI:RefreshModalMode()
+    assert(#m.selectedInsts == 1, "a dungeon is preselected")
+    local first = m.selectedInsts[1]
+    EventsUI:ToggleModalInstance(first)
+    assert(#m.selectedInsts == 1, "the last instance can't be unchecked")
+    for _, id in ipairs({ "brd", "lbrs", "ubrs" }) do EventsUI:ToggleModalInstance(id) end
+    assert(#m.selectedInsts == 4, "4 picks")
+    EventsUI:ToggleModalInstance("st_f")
+    assert(#m.selectedInsts == 4 and m.errorText:IsShown(), "5th pick refused with an inline error")
+    EventsUI:ToggleModalInstance("ubrs")
+    assert(#m.selectedInsts == 3, "unchecking works")
+    m.dayTs = c1.ns.Theme.DayStart(Bus.nowServer + 86400)
+    EventsUI:SubmitModal()
+    local saved = ns:Events()[EventsUI.selectedEventId]
+    assert(saved and #ns.GetEventInstances(saved) == 3 and saved.instanceId == first, "modal saves the 3 dungeons, first pick first")
+    EventsUI:OpenEditModal(saved)
+    assert(#m.selectedInsts == 3 and m.mode == "dungeon", "edit modal reloads the picks")
+    m:Hide()
+
+    -- i. Drawing over an existing event: a drag starting on its card creates a new one;
+    -- a plain click on the card still just selects it.
+    local Theme = ns.Theme
+    UI.weekStart = Theme.WeekStart(saved.startTs)
+    EventsUI.selectedEventId = nil
+    UI:Refresh()
+    local card = EventsUI:FindCard(saved.id)
+    assert(card and card.col, "card rendered with its column")
+    local grid = EventsUI.grid
+    env.GetCursorPosition = function() return 100, 600 - 1200 * 0.6 end
+    card._scripts.OnMouseDown(card, "LeftButton")
+    assert(grid.drag and grid.drag.fromCard == card, "drag starts from the card")
+    env.IsMouseButtonDown = function() return false end
+    grid:Update(0.016)
+    card._scripts.OnClick(card, "LeftButton")
+    assert(EventsUI.selectedEventId == saved.id and not m:IsShown(), "plain click selects, no new event")
+
+    -- A click (with 1-minute jitter) on a card keeps an open dialog: only a real drag closes it.
+    EventsUI:OpenEditModal(saved)
+    env.GetCursorPosition = function() return 100, 600 - 1200 * 0.6 end
+    card._scripts.OnMouseDown(card, "LeftButton")
+    env.IsMouseButtonDown = function() return true end
+    env.GetCursorPosition = function() return 100, 600 - 1201 * 0.6 end
+    grid:Update(0.016)
+    assert(m:IsShown() and not grid:IsCreateDragging(card), "jitter is not a drag and keeps the dialog")
+    env.IsMouseButtonDown = function() return false end
+    grid:Update(0.016)
+    assert(m:IsShown() and m.editEvent == saved, "edit dialog still open after a click on a card")
+    m:Hide()
+    env.GetCursorPosition = function() return 100, 600 - 1200 * 0.6 end
+
+    EventsUI.selectedEventId = nil
+    card._scripts.OnMouseDown(card, "LeftButton")
+    env.IsMouseButtonDown = function() return true end
+    env.GetCursorPosition = function() return 100, 600 - 1320 * 0.6 end
+    grid:Update(0.016)
+    assert(grid:IsCreateDragging(card), "drag moved")
+    card._scripts.OnClick(card, "LeftButton")
+    assert(EventsUI.selectedEventId == nil, "release on the card must not select it")
+    env.IsMouseButtonDown = function() return false end
+    grid:Update(0.016)
+    assert(m:IsShown() and m.editEvent == nil, "create modal opens for the drawn range")
+    card._scripts.OnClick(card, "LeftButton") -- mouse-up processed after the drag ended
+    assert(EventsUI.selectedEventId == nil, "late OnClick right after the drag is ignored too")
+    env.GetCursorPosition = function() return 100, 100 end
 end)
 
 ---------------------------------------------------------------------------

@@ -100,6 +100,7 @@ end
 function UI:CloseDialogs()
     if self.editor then self.editor:Hide() end
     if self.settingsDialog then self.settingsDialog:Hide() end
+    if self.helpDialog then self.helpDialog:Hide() end
     if ns.EventsUI and ns.EventsUI.modal then ns.EventsUI.modal:Hide() end
 end
 
@@ -253,6 +254,87 @@ function UI:OpenSettingsDialog()
     end
     dlg:SetHeight(math.max(110, y + 14))
     dlg:Show()
+end
+
+---------------------------------------------------------------------------
+-- Quick guide (? button, first opening, /sw help)
+---------------------------------------------------------------------------
+local HELP_W, HELP_TEXT_W = 460, 420
+
+function UI:CreateHelpDialog()
+    local dlg = Theme.CreateDialog("ScheduleWoWHelpDialog", f, L.HELP_TITLE, HELP_W, 460)
+    dlg.lines = {}
+    local prev
+    for _, step in ipairs(L.HELP_STEPS) do
+        local head = Theme.Font(dlg, "GameFontNormal", C.GOLD)
+        head:SetJustifyH("LEFT")
+        head:SetWidth(HELP_TEXT_W)
+        head:SetText(step[1])
+        if prev then
+            head:SetPoint("TOPLEFT", prev, "BOTTOMLEFT", 0, -10)
+        else
+            head:SetPoint("TOPLEFT", dlg, "TOPLEFT", 20, -36)
+        end
+        local body = Theme.Font(dlg, "GameFontHighlightSmall")
+        body:SetJustifyH("LEFT")
+        body:SetWidth(HELP_TEXT_W)
+        body:SetText(step[2])
+        body:SetPoint("TOPLEFT", head, "BOTTOMLEFT", 0, -3)
+        dlg.lines[#dlg.lines + 1] = head
+        dlg.lines[#dlg.lines + 1] = body
+        prev = body
+    end
+
+    local note = Theme.Font(dlg, "GameFontHighlightSmall", C.TEXT_MUTED)
+    note:SetJustifyH("LEFT")
+    note:SetWidth(HELP_TEXT_W)
+    note:SetText(L.HELP_NOTE)
+    note:SetPoint("TOPLEFT", prev, "BOTTOMLEFT", 0, -14)
+    dlg.lines[#dlg.lines + 1] = note
+
+    dlg.demoBtn = CreateFrame("Button", nil, dlg, "UIPanelButtonTemplate")
+    dlg.demoBtn:SetSize(150, 24)
+    dlg.demoBtn:SetPoint("BOTTOMLEFT", 18, 16)
+    dlg.demoBtn:SetScript("OnClick", function()
+        dlg:Hide()
+        if ns.Demo then ns.Demo:Toggle() end
+    end)
+
+    local closeBtn = CreateFrame("Button", nil, dlg, "UIPanelButtonTemplate")
+    closeBtn:SetSize(96, 24)
+    closeBtn:SetPoint("BOTTOMRIGHT", -18, 16)
+    closeBtn:SetText(L.CLOSE)
+    closeBtn:SetScript("OnClick", function() dlg:Hide() end)
+
+    self.helpDialog = dlg
+    return dlg
+end
+
+-- Fits the dialog to the wrapped text (font metrics differ between clients and languages).
+local function FitHelpHeight(dlg)
+    local h = 36
+    for i, fs in ipairs(dlg.lines) do
+        local gap = (i == #dlg.lines) and 14 or ((i % 2 == 1) and 10 or 3)
+        h = h + (fs:GetStringHeight() or 0) + gap
+    end
+    dlg:SetHeight(math.max(300, math.floor(h + 56)))
+end
+
+function UI:OpenHelp()
+    self:Create()
+    if not f:IsShown() then self:Toggle() end
+    local dlg = self.helpDialog or self:CreateHelpDialog()
+    dlg.demoBtn:SetText((ns.Demo and ns.Demo:IsActive()) and L.HELP_DEMO_EXIT or L.HELP_DEMO)
+    FitHelpHeight(dlg)
+    dlg:Show()
+end
+
+function UI:ToggleHelp()
+    if self.helpDialog and self.helpDialog:IsShown() then
+        self.helpDialog:Hide()
+    else
+        self:OpenHelp()
+    end
 end
 
 function UI:UpdateSettingsButton()
@@ -457,15 +539,43 @@ function UI:Create()
     end)
     self.settingsBtn = gear
 
+    -- "?" quick guide, left of the gear
+    local helpBtn = CreateFrame("Button", nil, f)
+    helpBtn:SetSize(24, 22)
+    helpBtn:SetPoint("RIGHT", gear, "LEFT", -4, 0)
+    helpBtn.bg = Theme.Tex(helpBtn, "BACKGROUND", C.BG_CARD, 0.90)
+    helpBtn.bg:SetAllPoints()
+    helpBtn.hl = Theme.Tex(helpBtn, "ARTWORK", C.HOVER, 0.12)
+    helpBtn.hl:SetAllPoints()
+    helpBtn.hl:SetAlpha(0)
+    helpBtn.bd = Theme.Border(helpBtn, C.BORDER, 0.80)
+    helpBtn.txt = Theme.Font(helpBtn, "GameFontNormal", C.GOLD)
+    helpBtn.txt:SetPoint("CENTER", 0, 0)
+    helpBtn.txt:SetText("?")
+    helpBtn:SetScript("OnClick", function() UI:ToggleHelp() end)
+    helpBtn:SetScript("OnEnter", function(selfBtn)
+        Theme.HoverIn(selfBtn.hl)
+        Theme.SetBorderColor(selfBtn.bd, C.BORDER_GOLD, 0.95)
+        GameTooltip:SetOwner(selfBtn, "ANCHOR_TOPLEFT")
+        GameTooltip:AddLine(L.HELP_BUTTON_TIP, 1, 0.82, 0)
+        GameTooltip:Show()
+    end)
+    helpBtn:SetScript("OnLeave", function(selfBtn)
+        Theme.HoverOut(selfBtn.hl)
+        Theme.SetBorderColor(selfBtn.bd, C.BORDER, 0.80)
+        GameTooltip:Hide()
+    end)
+    self.helpBtn = helpBtn
+
     self.syncLabel = Theme.Font(f, "GameFontNormalSmall", C.CYAN)
-    self.syncLabel:SetPoint("RIGHT", gear, "LEFT", -10, 0)
+    self.syncLabel:SetPoint("RIGHT", helpBtn, "LEFT", -10, 0)
     self.syncLabel:SetText(L.SYNC_ACTIVE)
     self.syncLabel:Hide()
     self.syncPulse = Theme.Pulse(self.syncLabel, 0.35, 1, 0.6)
 
     self.helpText = Theme.Font(f, "GameFontHighlightSmall", C.TEXT_MUTED)
     self.helpText:SetPoint("LEFT", f, "BOTTOMLEFT", Theme.PAD_X + 4, 19)
-    self.helpText:SetPoint("RIGHT", gear, "LEFT", -96, 0)
+    self.helpText:SetPoint("RIGHT", helpBtn, "LEFT", -96, 0)
     self.helpText:SetJustifyH("LEFT")
     self.helpText:SetWordWrap(false)
     self.helpText:SetText(L.HELP_DISPOS)
@@ -501,6 +611,11 @@ function UI:Create()
     f:SetScript("OnShow", function()
         Theme.PlayEntrance(f, 10)
         UI:Refresh()
+        -- First opening on this account: show the quick guide once.
+        if ns.db and not ns.db.helpSeen then
+            ns.db.helpSeen = true
+            UI:OpenHelp()
+        end
         if not UI.scrolled then
             UI.scrolled = true
             if C_Timer and C_Timer.After then

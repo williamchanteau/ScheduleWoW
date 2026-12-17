@@ -41,8 +41,8 @@ L.SLOT_TOO_LONG = "An availability can't last more than 48 hours."
 L.SLOT_CHANGED = "This availability changed or was deleted meanwhile. Reopen it and try again."
 L.EVENT_SAVED = "Event saved."
 L.EVENT_DELETED = "Event deleted."
-L.CHECKIN_SAVED = "Check-in: %s"
-L.CONFIRM_DELETE_EVENT = "Delete \"%s\"?\nEveryone's check-ins for this event will be lost."
+L.CHECKIN_SAVED = "Sign-up: %s"
+L.CONFIRM_DELETE_EVENT = "Delete \"%s\"?\nEveryone's sign-ups for this event will be lost."
 L.EMPTY_WEEK_HINT = "Drag on the grid to share when you're available"
 L.SIDE_SUMMARY = "%d player(s)"
 L.TIME_FILTER_TIP = "Click to clear the time filter"
@@ -102,29 +102,31 @@ L.EVENT_END = "End:"
 L.EVENT_NOTE = "Note (optional, max 100 chars):"
 L.EVENT_ORGANIZER = "Organizer: %s"
 L.EVENT_NO_TITLE = "Select an instance or enter a title."
+L.EVENT_MULTI_HINT = "Several choices allowed (max %d)"
+L.EVENT_MAX_INSTANCES = "Up to %d instances per event."
 L.EVENT_BAD_TIME = "End time must be after start time."
 L.EVENT_NOT_AUTHOR = "Only the event creator can edit or delete it."
-L.EVENT_SELECT_HINT = "Right-click an event for quick check-in."
+L.EVENT_SELECT_HINT = "Right-click an event to sign up quickly."
 L.EVENTS_WEEK_LIST = "This week"
 L.NO_EVENTS = "No guild events scheduled for this week."
-L.HELP_EVENTS = "Drag on the grid or click '+ New Event' to schedule. Click an event to check in."
-L.TOOLTIP_EVENT = "Click: open check-in & roster  -  Right-click: quick check-in"
+L.HELP_EVENTS = "Drag on the grid (even over an event) or click '+ New Event'. Click an event to sign up."
+L.TOOLTIP_EVENT = "Click: sign up & roster  -  Right-click: quick sign-up"
 
 -- Check-in & Roster
-L.MY_CHECKIN = "My check-in"
-L.STATUS_YES = "Present"
+L.MY_CHECKIN = "My sign-up"
+L.STATUS_YES = "Signed up"
 L.STATUS_MAYBE = "Maybe"
 L.STATUS_NO = "Absent"
 L.STATUS_NONE = "No response"
-L.ROSTER_COUNTS = "Present: %d  |  Maybe: %d  |  Absent: %d"
+L.ROSTER_COUNTS = "Signed up: %d  |  Maybe: %d  |  Absent: %d"
 L.ROSTER_FLEX_FMT = "%s (%d, +%d flex)"
 L.ROSTER_GROUP_FMT = "%s (%d)"
-L.INVITE_ALL = "Invite all present"
-L.INVITE_NONE = "No present players to invite (already grouped or none registered)."
-L.INVITE_STARTED = "Inviting %d present player(s)..."
+L.INVITE_ALL = "Invite all signed up"
+L.INVITE_NONE = "No signed-up players to invite (already grouped or nobody signed up)."
+L.INVITE_STARTED = "Inviting %d signed-up player(s)..."
 L.INVITE_WAIT_RAID = "Waiting for the first player to join before converting to raid..."
 L.INVITE_CONVERTING = "Converting party to raid..."
-L.INVITE_DONE = "Finished inviting present players."
+L.INVITE_DONE = "Finished inviting signed-up players."
 L.INVITE_TIMEOUT = "Timed out waiting for a player to join for raid conversion."
 L.INVITE_CONVERT_FAILED = "Could not convert the party to a raid. Invitations stopped."
 L.RELAYED_OWN_RECORDS = "%d entries in your name were received via %s. Edited from another PC or after a reinstall? If not, check them and fix them."
@@ -148,6 +150,20 @@ L.MONTHS = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct
 -- Language override
 L.LANG_SET = "Addon language: %s. Type /reload to apply it everywhere."
 L.LANG_USAGE = "Usage: /sw lang en | fr | auto (auto = game language)"
+
+-- Quick guide (? button, first launch, /sw help)
+L.HELP_TITLE = "Quick guide"
+L.HELP_BUTTON_TIP = "Quick guide: how the planner works"
+L.HELP_STEPS = {
+    { "1. Share when you can play", "In the Availability tab, drag on the grid to add a slot with your roles and what you want to do. Drag a slot to move it, its edges to resize it." },
+    { "2. See when the guild is online", "Shaded columns show guildmates' availability; a green outline means a full group (tank, healer, 3 DPS) is possible. Click a shaded area to list those players." },
+    { "3. Create an event", "In the Events tab, click '+ New Event' or drag on the grid. Pick one or several dungeons or raids, or a custom title. Several events can share the same hours." },
+    { "4. Sign up", "Click an event, check your roles, then answer Signed up, Maybe or Absent. Right-click an event to answer quickly." },
+    { "5. Form the group", "The organizer clicks 'Invite all signed up': everyone signed up is invited, and the party becomes a raid when needed." },
+}
+L.HELP_NOTE = "Everything syncs through the guild: your guildmates need the addon too. Reopen this guide with the ? button or /sw help."
+L.HELP_DEMO = "Try the demo"
+L.HELP_DEMO_EXIT = "Exit the demo"
 
 -- English snapshot, so the language can be switched back at runtime.
 local EN = {}
@@ -191,8 +207,8 @@ local function ApplyFrench()
     L.SLOT_CHANGED = "Cette dispo a changé ou a été supprimée entre-temps. Rouvre-la et réessaie."
     L.EVENT_SAVED = "Événement enregistré."
     L.EVENT_DELETED = "Événement supprimé."
-    L.CHECKIN_SAVED = "Check-in : %s"
-    L.CONFIRM_DELETE_EVENT = "Supprimer « %s » ?\nLes check-ins de tous les membres seront perdus."
+    L.CHECKIN_SAVED = "Inscription : %s"
+    L.CONFIRM_DELETE_EVENT = "Supprimer « %s » ?\nLes inscriptions de tous les membres seront perdues."
     L.EMPTY_WEEK_HINT = "Glisse dans la grille pour indiquer quand tu es dispo"
     L.SIDE_SUMMARY = "%d joueur(s)"
     L.TIME_FILTER_TIP = "Clic : retirer le filtre horaire"
@@ -252,29 +268,31 @@ local function ApplyFrench()
     L.EVENT_NOTE = "Note (optionnelle, 100 car. max) :"
     L.EVENT_ORGANIZER = "Organisé par %s"
     L.EVENT_NO_TITLE = "Choisis une instance ou saisis un titre."
+    L.EVENT_MULTI_HINT = "Plusieurs choix possibles (max %d)"
+    L.EVENT_MAX_INSTANCES = "%d instances maximum par événement."
     L.EVENT_BAD_TIME = "L'heure de fin doit être après l'heure de début."
     L.EVENT_NOT_AUTHOR = "Seul le créateur de l'événement peut le modifier ou le supprimer."
-    L.EVENT_SELECT_HINT = "Clic droit sur un événement : check-in rapide."
+    L.EVENT_SELECT_HINT = "Clic droit sur un événement : inscription rapide."
     L.EVENTS_WEEK_LIST = "Cette semaine"
     L.NO_EVENTS = "Aucun événement de guilde prévu cette semaine."
-    L.HELP_EVENTS = "Glisse dans la grille ou clique sur « + Nouvel événement ». Clique sur un événement pour voir les inscrits et répondre."
-    L.TOOLTIP_EVENT = "Clic : ouvrir le check-in et le roster  -  Clic droit : check-in rapide"
+    L.HELP_EVENTS = "Glisse dans la grille (même sur un événement) ou clique sur « + Nouvel événement ». Clique sur un événement pour t'inscrire."
+    L.TOOLTIP_EVENT = "Clic : s'inscrire et voir les inscrits  -  Clic droit : inscription rapide"
 
     -- Check-in & Roster
-    L.MY_CHECKIN = "Mon check-in"
-    L.STATUS_YES = "Présent"
+    L.MY_CHECKIN = "Mon inscription"
+    L.STATUS_YES = "Inscrit"
     L.STATUS_MAYBE = "Peut-être"
     L.STATUS_NO = "Absent"
     L.STATUS_NONE = "Non répondu"
-    L.ROSTER_COUNTS = "Présents : %d  |  Peut-être : %d  |  Absents : %d"
+    L.ROSTER_COUNTS = "Inscrits : %d  |  Peut-être : %d  |  Absents : %d"
     L.ROSTER_FLEX_FMT = "%s (%d, +%d flex)"
     L.ROSTER_GROUP_FMT = "%s (%d)"
-    L.INVITE_ALL = "Inviter tous les présents"
-    L.INVITE_NONE = "Aucun présent à inviter (déjà dans le groupe ou aucun inscrit)."
-    L.INVITE_STARTED = "Invitation de %d présent(s)..."
+    L.INVITE_ALL = "Inviter tous les inscrits"
+    L.INVITE_NONE = "Aucun inscrit à inviter (déjà dans le groupe ou personne d'inscrit)."
+    L.INVITE_STARTED = "Invitation de %d inscrit(s)..."
     L.INVITE_WAIT_RAID = "En attente qu'un premier joueur rejoigne pour convertir en raid..."
     L.INVITE_CONVERTING = "Conversion du groupe en raid..."
-    L.INVITE_DONE = "Invitations des présents terminées."
+    L.INVITE_DONE = "Invitations des inscrits terminées."
     L.INVITE_TIMEOUT = "Délai dépassé en attendant un joueur pour la conversion en raid."
     L.INVITE_CONVERT_FAILED = "Impossible de convertir le groupe en raid. Invitations arrêtées."
     L.RELAYED_OWN_RECORDS = "%d entrées à ton nom reçues via %s. Modifiées depuis un autre PC ou après une réinstallation ? Sinon, vérifie-les et corrige-les."
@@ -298,6 +316,20 @@ local function ApplyFrench()
     -- Language override
     L.LANG_SET = "Langue de l'add-on : %s. Tape /reload pour l'appliquer partout."
     L.LANG_USAGE = "Usage : /sw lang en | fr | auto (auto = langue du jeu)"
+
+    -- Quick guide
+    L.HELP_TITLE = "Guide rapide"
+    L.HELP_BUTTON_TIP = "Guide rapide : comment marche le planning"
+    L.HELP_STEPS = {
+        { "1. Indique quand tu peux jouer", "Dans l'onglet Dispos, glisse dans la grille pour poser un créneau avec tes rôles et ce que tu veux faire. Fais glisser un créneau pour le déplacer, ses bords pour l'ajuster." },
+        { "2. Vois quand la guilde est là", "Les colonnes colorées montrent les dispos de la guilde ; un contour vert signale qu'un groupe complet (tank, heal, 3 DPS) est possible. Clique sur une zone colorée pour lister ces joueurs." },
+        { "3. Crée un événement", "Dans l'onglet Événements, clique sur « + Nouvel événement » ou glisse dans la grille. Choisis un ou plusieurs donjons ou raids, ou un titre libre. Plusieurs événements peuvent avoir lieu en même temps." },
+        { "4. Inscris-toi", "Clique sur un événement, coche tes rôles, puis réponds Inscrit, Peut-être ou Absent. Clic droit sur un événement pour répondre plus vite." },
+        { "5. Forme le groupe", "L'organisateur clique sur « Inviter tous les inscrits » : tous les inscrits sont invités, et le groupe passe en raid si besoin." },
+    }
+    L.HELP_NOTE = "Tout se synchronise via la guilde : les membres de ta guilde doivent aussi avoir l'addon. Rouvre ce guide avec le bouton ? ou /sw help."
+    L.HELP_DEMO = "Essayer la démo"
+    L.HELP_DEMO_EXIT = "Quitter la démo"
 end
 
 local CLIENT_LOCALE = (GetLocale and GetLocale() == "frFR") and "frFR" or "enUS"

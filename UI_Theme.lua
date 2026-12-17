@@ -1794,12 +1794,22 @@ function Grid:UpdateTimeOverlays(days, now, today, selectedDay)
     end
 end
 
--- Create-drag (empty grid area or heat segment). Driven by Grid:Update from the window OnUpdate.
-function Grid:BeginCreate(col, seg)
+-- Create-drag (empty grid area, heat segment, or an event card so a second event can be drawn
+-- over the same hours). Driven by Grid:Update from the window OnUpdate.
+function Grid:BeginCreate(col, seg, fromCard)
     GameTooltip:Hide()
-    if self.opts.onBeginDrag then self.opts.onBeginDrag() end
+    -- From a card, a plain click only selects the event: dialogs close once the drag really moves.
+    if not fromCard and self.opts.onBeginDrag then self.opts.onBeginDrag() end
     local m = self:CursorMinute(col)
-    self.drag = { col = col, anchor = math.floor(m / 15) * 15, cur = m, moved = false, seg = seg }
+    self.drag = { col = col, anchor = math.floor(m / 15) * 15, start = m, cur = m, moved = false, seg = seg, fromCard = fromCard }
+end
+
+-- True while a create-drag started on `card` has really moved, or just ended: the mouse-up can
+-- reach the card's OnClick after Grid:Update already finished the drag, and must not select it.
+function Grid:IsCreateDragging(card)
+    local d = self.drag
+    if d ~= nil then return d.moved and d.fromCard == card end
+    return self.dragEndedCard == card and GetTime() - (self.dragEndedAt or 0) < 0.15
 end
 
 function Grid:DragRange()
@@ -1824,7 +1834,17 @@ function Grid:Update(elapsed)
         return
     end
     local m = self:CursorMinute(d.col)
-    if math.abs(m - (d.anchor + 7.5)) > 7.5 then d.moved = true end
+    if not d.moved then
+        if d.fromCard then
+            -- Real travel from the press point (a 1 px jitter on a card stays a click).
+            if math.abs(m - d.start) >= 7.5 then
+                d.moved = true
+                if self.opts.onBeginDrag then self.opts.onBeginDrag() end
+            end
+        elseif math.abs(m - (d.anchor + 7.5)) > 7.5 then
+            d.moved = true
+        end
+    end
     if d.moved then
         -- A plain click near the viewport edge must not scroll the grid: only a real drag does.
         self:AutoScroll(elapsed)
@@ -1851,9 +1871,12 @@ function Grid:FinishCreate()
     self.drag = nil
     self:HidePreview()
     if not d.moved then
-        if self.opts.onClick then self.opts.onClick(d.col.index, d.seg) end
+        -- A plain click on a card is the card's own OnClick (select the event).
+        if not d.fromCard and self.opts.onClick then self.opts.onClick(d.col.index, d.seg) end
         return
     end
+    self.dragEndedAt = GetTime()
+    self.dragEndedCard = d.fromCard
     if self.opts.onCreate then self.opts.onCreate(d.col.index, lo, hi) end
 end
 

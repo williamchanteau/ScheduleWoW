@@ -30,7 +30,7 @@ Everyone in the guild paints the hours they can play on a shared week grid, so y
 - Peer-to-peer sync over the guild addon channel; members who were offline catch up from whoever is online (relay trust configurable).
 - Rate-limited, combat-safe sending; past slots and events are cleaned up automatically.
 - Minimap button and a "Planner" button on the Group Finder and Guild windows.
-- English and French, 24h or 12h clock (follows your game setting), optional animations, Esc closes dialogs in order.
+- English and French (follows your client, or force it with `/sw lang`), 24h or 12h clock (follows your game setting), optional animations, Esc closes dialogs in order.
 
 ## Screenshots
 
@@ -56,6 +56,7 @@ Your guildmates need the addon too: sync only happens between players who have i
 | `/sw demo` | Toggle demo mode (sample guild, nothing saved or sent) |
 | `/sw sync` | Force a sync with the guild |
 | `/sw status` | Show what the sync relies on (your name, guild, roster, records) |
+| `/sw lang en` \| `fr` \| `auto` | Force the addon language (auto follows your game client); `/reload` to apply everywhere |
 | `/sw debug` | Toggle sync diagnostics in chat (every frame sent/received, and why a record is ignored) |
 | `/sw relay` | Show the relay trust setting and guild ranks |
 | `/sw relay guild` \| `rank <N>` \| `none` | Accept relayed data from any member, ranks 1..N only, or nobody |
@@ -101,4 +102,4 @@ Bug reports and suggestions are welcome in [Issues](../../issues). For a Lua err
 
 **Commandes :** `/sw` ouvre le planning, `/sw demo` affiche une guilde fictive pour tester seul (rien n'est sauvegardé ni envoyé), `/sw sync` force la synchro, `/sw relay` règle la confiance accordée aux relais.
 
-L'addon est entièrement traduit en français et suit la langue de ton client.
+L'addon est entièrement traduit en français et suit la langue de ton client ; `/sw lang fr` ou `/sw lang en` force la langue (`/sw lang auto` pour revenir à celle du jeu).

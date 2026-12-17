@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `/sw lang en | fr | auto`: force the addon language regardless of the game client (saved per account; `/reload` refreshes windows already open).
+- Screenshots retaken with the English interface.
+
 ## 0.4.2
 
 - **Fix: live sync between guildmates on Forever.** `UnitName("player")` only returns the first name there, while addon messages and the guild roster use the full name, so every live update was rejected and data only arrived through the login sync after a `/reload`. Your full name now comes from the guild roster (matched by GUID), and sync waits until it is known. Records saved under a first name by older versions are renamed to the full name, never deleted.

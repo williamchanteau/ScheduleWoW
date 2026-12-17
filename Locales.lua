@@ -1,4 +1,4 @@
--- ScheduleWoW: Localization (English default, French when client locale is frFR)
+-- ScheduleWoW: Localization (English default, French when client locale is frFR, /sw lang to override)
 local _, ns = ...
 
 local L = {}
@@ -145,7 +145,17 @@ L.RELAY_INVALID_RANK = "Invalid rank. Guild ranks:"
 L.DAYS = { "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" }
 L.MONTHS = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" }
 
-if GetLocale and GetLocale() == "frFR" then
+-- Language override
+L.LANG_SET = "Addon language: %s. Type /reload to apply it everywhere."
+L.LANG_USAGE = "Usage: /sw lang en | fr | auto (auto = game language)"
+
+-- English snapshot, so the language can be switched back at runtime.
+local EN = {}
+for k, v in pairs(L) do
+    EN[k] = v
+end
+
+local function ApplyFrench()
     -- General
     L.TAB = "Planning"
     L.TAB_DISPOS = "Dispos"
@@ -284,4 +294,29 @@ if GetLocale and GetLocale() == "frFR" then
     -- Calendar labels
     L.DAYS = { "Lun", "Mar", "Mer", "Jeu", "Ven", "Sam", "Dim" }
     L.MONTHS = { "janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc." }
+
+    -- Language override
+    L.LANG_SET = "Langue de l'add-on : %s. Tape /reload pour l'appliquer partout."
+    L.LANG_USAGE = "Usage : /sw lang en | fr | auto (auto = langue du jeu)"
 end
+
+local CLIENT_LOCALE = (GetLocale and GetLocale() == "frFR") and "frFR" or "enUS"
+
+-- Active addon language: "enUS" or "frFR". Follows the client unless overridden (/sw lang).
+ns.locale = CLIENT_LOCALE
+
+-- Rebuilds L in place for the given language (nil or unknown = client language).
+-- Frames already built keep their text until /reload.
+function ns.SetLocale(code)
+    local loc = (code == "enUS" or code == "frFR") and code or CLIENT_LOCALE
+    for k in pairs(L) do
+        L[k] = nil
+    end
+    for k, v in pairs(EN) do
+        L[k] = v
+    end
+    if loc == "frFR" then ApplyFrench() end
+    ns.locale = loc
+end
+
+ns.SetLocale(nil)

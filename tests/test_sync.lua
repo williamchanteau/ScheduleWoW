@@ -2075,6 +2075,34 @@ RunTest("19. Name resolution edge cases (homonym GUID, no sync while unresolved,
     assert(ns.me == "William Grimwell", "the resolved name is locked for the session")
 end)
 
+RunTest("20. Language override (/sw lang en | fr | auto, saved across sessions)", function()
+    Bus:Reset()
+    local c = CreateClient({ name = "Arthur Pendragon", class = "WARRIOR", level = 60, locale = "frFR" })
+    local ns = c.ns
+    assert(ns.locale == "frFR" and ns.L.TODAY == "Aujourd'hui", "follows the French client by default")
+
+    c.env.SlashCmdList.SCHEDULEWOW("lang en")
+    assert(ns.db.locale == "enUS" and ns.locale == "enUS", "override saved")
+    assert(ns.L.TODAY == "Today" and ns.L.DAYS[1] == "Mon", "strings switched to English in place")
+    assert(ns.Instances:GetName("bd") == "Barrow Deeps", "instance names follow the override")
+
+    c.env.SlashCmdList.SCHEDULEWOW("lang xx")
+    assert(ns.db.locale == "enUS" and ns.L.TODAY == "Today", "an invalid argument changes nothing")
+
+    c.env.SlashCmdList.SCHEDULEWOW("lang auto")
+    assert(ns.db.locale == nil and ns.L.TODAY == "Aujourd'hui", "auto goes back to the client language")
+
+    c.env.SlashCmdList.SCHEDULEWOW("lang fr")
+    assert(ns.db.locale == "frFR" and ns.L.TODAY == "Aujourd'hui", "explicit French")
+
+    local c2 = CreateClient({ name = "Claire Lumiere", class = "PRIEST", level = 60, locale = "frFR",
+        initialDB = { locale = "enUS" } })
+    assert(c2.ns.locale == "enUS" and c2.ns.L.TAB_EVENTS == "Events", "saved override applied at load")
+    local c3 = CreateClient({ name = "Vex Ombrelame", class = "ROGUE", level = 60, locale = "enUS",
+        initialDB = { locale = "bogus" } })
+    assert(c3.ns.locale == "enUS" and c3.ns.db.locale == nil, "a corrupt saved value is dropped")
+end)
+
 ---------------------------------------------------------------------------
 -- Summary
 ---------------------------------------------------------------------------

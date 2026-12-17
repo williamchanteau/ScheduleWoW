@@ -377,6 +377,8 @@ function ns:InitDB()
     db.guilds = db.guilds or {}
     db.lastRev = tonumber(db.lastRev) or 0
     db.minimap = db.minimap or { angle = 200, hide = false }
+    if db.locale ~= "enUS" and db.locale ~= "frFR" then db.locale = nil end
+    if db.locale and ns.SetLocale then ns.SetLocale(db.locale) end
 
     local ver = tonumber(db.schemaVersion) or 1
     if ver < ns.SCHEMA_VERSION then
@@ -1777,6 +1779,19 @@ if SlashCmdList then
         end
         if msg == "status" then
             ns:PrintStatus()
+            return
+        end
+        local langArg = msg:match("^lang%s*(.*)$")
+        if langArg then
+            local codes = { en = "enUS", fr = "frFR", auto = false }
+            local code = codes[langArg]
+            if code == nil or not ns.db then
+                ns.Print(L.LANG_USAGE)
+                return
+            end
+            ns.db.locale = code or nil
+            ns.SetLocale(ns.db.locale)
+            ns.Print(string.format(L.LANG_SET, ns.locale))
             return
         end
         local relayArgs = msg:match("^relay%s*(.*)$")

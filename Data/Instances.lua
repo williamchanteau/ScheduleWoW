@@ -72,7 +72,7 @@ Instances.LIST = LIST
 Instances.BY_ID = BY_ID
 
 local function IsFrench(locale)
-    local loc = locale or (GetLocale and GetLocale()) or "enUS"
+    local loc = locale or ns.locale or (GetLocale and GetLocale()) or "enUS"
     return loc == "frFR"
 end
 

@@ -68,7 +68,7 @@ local function BuildStore()
     local weekStart = Theme.WeekStart(now)
     local faction = UnitFactionGroup and UnitFactionGroup("player")
     local hybrid = (faction == "Horde") and "SHAMAN" or "PALADIN"
-    local text = TEXT[(GetLocale and GetLocale() == "frFR") and "frFR" or "enUS"]
+    local text = TEXT[ns.locale == "frFR" and "frFR" or "enUS"]
     local myClass, myLevel = ns.GetPlayerMeta()
     local me = ns.me or "Me"
 

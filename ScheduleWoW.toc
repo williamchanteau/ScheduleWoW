@@ -1,9 +1,9 @@
 ## Interface: 16001
 ## Title: ScheduleWoW
-## Notes: Share your availability and organize guild events (dungeons & raids) with check-in.
-## Notes-frFR: Partage tes disponibilités et organise les événements de guilde (donjons & raids) avec check-in.
+## Notes: Share your availability and organize guild events (dungeons & raids) with sign-ups.
+## Notes-frFR: Partage tes disponibilités et organise les événements de guilde (donjons & raids) avec inscriptions.
 ## Author: William
-## Version: 0.4.3
+## Version: 0.5.0
 ## SavedVariables: ScheduleWoWDB
 ## IconTexture: Interface\AddOns\ScheduleWoW\Media\Logo
 

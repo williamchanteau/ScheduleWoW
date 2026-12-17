@@ -2,13 +2,15 @@
 
 # ScheduleWoW
 
-**Guild availability planner and event check-in for World of Warcraft: Forever.**
+**Guild availability planner and event sign-ups for World of Warcraft: Forever.**
 
-Everyone in the guild paints the hours they can play on a shared week grid, so you can see at a glance when a full group is online. Organizers post dungeons, raids or custom events, members check in with their role, and the organizer invites everyone in one click. Everything syncs between guildmates through the addon channel: no website, no Discord bot, no account.
+Everyone in the guild paints the hours they can play on a shared week grid, so you can see at a glance when a full group is online. Organizers post dungeons, raids or custom events, members sign up with their role, and the organizer invites everyone in one click. Everything syncs between guildmates through the addon channel: no website, no Discord bot, no account.
 
 ![Availability tab](docs/screenshots/availability.png)
 
-> **Try it solo:** type `/sw demo` to fill the planner with a sample guild (fake guildmates, events and check-ins). Nothing is saved or sent to your guild; type `/sw demo` again or `/reload` to go back.
+> **New here?** Click the **?** button in the bottom-right corner (or type `/sw help`) for a five-step guide.
+>
+> **Try it solo:** type `/sw demo` to fill the planner with a sample guild (fake guildmates, events and sign-ups). Nothing is saved or sent to your guild; type `/sw demo` again or `/reload` to go back.
 
 ## Features
 
@@ -21,10 +23,12 @@ Everyone in the guild paints the hours they can play on a shared week grid, so y
 
 **Events**
 - Create dungeon, raid or custom events from a button or by dragging on the grid; guild availability is shown in the background to pick a good time.
+- Offer several dungeons (or raids) in one event, up to 4, and pick on the spot.
+- Several events can run at the same time: drag even over an existing event; overlapping events are shown side by side.
 - Built-in instance list (Forever dungeons and raids plus the classic ones), in English and French.
-- Check-in as Present / Maybe / Absent with your role(s); live role counts and a fill bar for raids.
-- Right-click an event card for quick check-in; organizers can edit or delete their events.
-- "Invite all present": invites every checked-in player, converting to a raid when needed.
+- Sign up as Signed up / Maybe / Absent with your role(s); live role counts and a fill bar for raids.
+- Right-click an event card to sign up quickly; organizers can edit or delete their events.
+- "Invite all signed up": invites every signed-up player, converting to a raid when needed.
 
 **Sync & quality of life**
 - Peer-to-peer sync over the guild addon channel; members who were offline catch up from whoever is online (relay trust configurable).
@@ -34,7 +38,7 @@ Everyone in the guild paints the hours they can play on a shared week grid, so y
 
 ## Screenshots
 
-| Availability | Events & check-in |
+| Availability | Events & sign-ups |
 | --- | --- |
 | ![Availability](docs/screenshots/availability.png) | ![Events](docs/screenshots/events.png) |
 | **Slot editor** | **Create an event** |
@@ -53,6 +57,7 @@ Your guildmates need the addon too: sync only happens between players who have i
 | Command | Effect |
 | --- | --- |
 | `/sw` or `/schedulewow` | Open / close the planner |
+| `/sw help` | Open the quick guide |
 | `/sw demo` | Toggle demo mode (sample guild, nothing saved or sent) |
 | `/sw sync` | Force a sync with the guild |
 | `/sw status` | Show what the sync relies on (your name, guild, roster, records) |
@@ -93,11 +98,11 @@ Bug reports and suggestions are welcome in [Issues](../../issues). For a Lua err
 
 - Chacun indique ses créneaux sur une grille de la semaine (glisser pour créer, déplacer, redimensionner), avec ses rôles, ce qu'il veut faire (XP, donjons, raids) et une note.
 - Un léger fond montre quand les membres de la guilde sont dispos, et un cadre vert signale les moments où un groupe complet (tank, heal, 3 DPS) est possible ; un clic filtre la liste et permet d'inviter ou d'envoyer un MP.
-- Les organisateurs créent des événements (donjons, raids ou personnalisés) ; les membres font leur check-in (Présent / Peut-être / Absent) avec leur rôle, et l'organisateur invite tous les présents en un clic (passage en raid automatique).
+- Les organisateurs créent des événements (un ou plusieurs donjons ou raids au choix, ou un titre libre), et plusieurs événements peuvent avoir lieu en même temps ; les membres s'inscrivent (Inscrit / Peut-être / Absent) avec leur rôle, et l'organisateur invite tous les inscrits en un clic (passage en raid automatique).
 - Tout se synchronise entre membres de la guilde via le canal d'addon : pas de site, pas de bot.
 
 **Installation :** télécharge le zip dans [Releases](../../releases), extrais-le dans `World of Warcraft\_forever_\Interface\AddOns\` (tu dois avoir `AddOns\ScheduleWoW\ScheduleWoW.toc`), puis relance le jeu. Tes coéquipiers doivent aussi avoir l'addon.
 
-**Commandes :** `/sw` ouvre le planning, `/sw demo` affiche une guilde fictive pour tester seul (rien n'est sauvegardé ni envoyé), `/sw sync` force la synchro, `/sw relay` règle la confiance accordée aux relais.
+**Commandes :** `/sw` ouvre le planning, `/sw help` (ou le bouton **?**) affiche le guide rapide, `/sw demo` affiche une guilde fictive pour tester seul (rien n'est sauvegardé ni envoyé), `/sw sync` force la synchro, `/sw relay` règle la confiance accordée aux relais.
 
 L'addon est entièrement traduit en français et suit la langue de ton client ; `/sw lang fr` ou `/sw lang en` force la langue (`/sw lang auto` pour revenir à celle du jeu).

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.0
+
+- **Several instances per event:** tick up to 4 dungeons (or raids) in the event dialog ("we pick on the spot"). The title lists them all and hovering it in the detail panel shows the full list. Guildmates still on 0.4.x see the event with its first instance; check-ins keep working both ways.
+- **Overlapping events:** drag on the grid even over an existing event to schedule another one at the same time (a plain click still opens the event). Overlapping events are shown side by side.
+- **"Signed up" instead of "Present":** check-in answers are now Signed up / Maybe / Absent, and the organizer button is "Invite all signed up". Only the wording changes; saved answers are kept.
+- **Quick guide:** a "?" button in the footer (or `/sw help`) explains the planner in five steps, with a shortcut to the demo. It opens once on the first launch.
+
 ## 0.4.3
 
 - `/sw lang en | fr | auto`: force the addon language regardless of the game client (saved per account; `/reload` refreshes windows already open).

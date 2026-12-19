@@ -1,4 +1,4 @@
--- ScheduleWoW v0.2: Conflict-free P2P Guild Synchronization
+-- ScheduleWoW v0.7: Conflict-free P2P Guild Synchronization
 --
 -- Wire protocol v2 (prefix "SchedWoW", every emitted frame strictly <= 250 bytes):
 --   Direct broadcasts (authoritative: sender MUST match owner):
@@ -11,6 +11,7 @@
 --     2c~rsvp~rsvp...      Relayed event check-ins
 --   Summary & reconciliation:
 --     2S~owner=sRev.sCnt:eRev.eCnt:rRev.rCnt~...
+--     2D~owner=sDig.eDig.rDig~...   (v0.7 optional per-owner digests; ignored by v0.4-v0.6)
 --     2E                   End of summary
 --   Multi-part chunking (automatically splits any logical frame > 250 bytes):
 --     2P~msgId~idx~total~slice
@@ -22,41 +23,66 @@ ns.Comm = Comm
 local MAX_MSG = 250       -- Hard limit below WoW's 255-byte addon message cap
 local MAX_TOKENS = 6      -- Short burst capacity, then 1 message / second
 local MAX_TRIES = 5
-local SYNC_WINDOW = 60    -- Seconds a client accepts sync relay whispers after requesting sync
+local SYNC_WINDOW = 60    -- Seconds a client accepts sync relay whispers after transmitting 2E
+local SYNC_WINDOW_MAX = 180 -- Ceiling when extending an active sync window during large transfers
 local CHUNK_TTL = 45      -- Seconds before incomplete multi-part buffers expire
 -- Abuse limits (the protocol is public): bounded memory and bounded replies per peer.
-local MAX_QUEUE_WHISPER = 400   -- Outbound frames above which sync replies (whispers) are dropped
+local MAX_QUEUE_WHISPER = 400   -- Outbound whisper frames above which sync replies are dropped
 local MAX_CHUNK_BUFFERS = 64    -- Open multi-part buffers, all senders
 local MAX_CHUNK_PER_SENDER = 6  -- Open multi-part buffers per sender
-local SUMMARY_TTL = 60          -- Seconds a summary may stay open without its "2E" end frame
+local SUMMARY_TTL = 60          -- Seconds a summary may stay idle without another 2S/2D/2E frame
 local MAX_SUMMARY_OWNERS = 500  -- Owners accepted in one peer summary
-local RECONCILE_COOLDOWN = 15   -- Seconds between two reconciliations for the same peer + channel
+local RECONCILE_COOLDOWN = 15   -- Seconds between two reconciliations for the same peer
+local MAX_SEEN_SENDERS = 200
+local DIGEST_MOD = 60466175     -- 36^5 - 1: <= 5 base36 chars, exact integer math in Lua 5.1 doubles
 
-local queue = {}
+-- Two O(1) FIFO ring queues: live GUILD broadcasts always drain ahead of best-effort WHISPER dumps.
+local guildQ = { head = 1, tail = 0 }
+local whisperQ = { head = 1, tail = 0 }
+local function QSize(q) return q.tail - q.head + 1 end
+local function QPush(q, item)
+    q.tail = q.tail + 1
+    q[q.tail] = item
+end
+local function QPeek(q)
+    return q.head <= q.tail and q[q.head] or nil
+end
+local function QPop(q)
+    if q.head > q.tail then return nil end
+    local item = q[q.head]
+    q[q.head] = nil
+    q.head = q.head + 1
+    if q.head > q.tail then q.head, q.tail = 1, 0 end
+    return item
+end
+
 local tokens = MAX_TOKENS
 local lastRefill = GetTime and GetTime() or 0
 local msgSeq = 0
-local partialSummary = {}   -- key -> { ts, n, sum }
+local partialSummary = {}   -- key -> { ts, firstTs, n, sum }
 local chunkBuffers = {}
-local lastReconcile = {}    -- key -> GetTime() of the last reconciliation
-local pendingReconcile = {} -- key -> { theirs } deferred to the end of the cooldown
+local lastReconcile = {}    -- sender -> GetTime() of the last reconciliation
+local pendingReconcile = {} -- sender -> { theirs, fromGuild } deferred to the end of the cooldown
 local globalSyncUntil = -1
+local globalSyncCap = -1
 local peerSyncUntil = {}
+local peerSyncCap = {}
 
 local function Dbg(...) ns.Debug(...) end
-local seenSenders = {} -- raw sender names already reported by /sw debug
+local seenSenders, seenSendersCount = {}, 0 -- raw sender names already reported by /sw debug
 local function Where(channel, target)
     return target and (channel .. " " .. string.format("%q", target)) or channel
 end
 
 ---------------------------------------------------------------------------
--- Compact Base36 & Escaping Helpers
+-- Compact Base36, Strict Decoders & Escaping Helpers
 ---------------------------------------------------------------------------
 local B36 = "0123456789abcdefghijklmnopqrstuvwxyz"
 
 local function ToB36(n)
-    n = math.floor(tonumber(n) or 0)
-    if n <= 0 then return "0" end
+    n = tonumber(n)
+    if not n or n ~= n or n == math.huge or n == -math.huge or n <= 0 then return "0" end
+    n = math.floor(n)
     local out = {}
     while n > 0 do
         local rem = n % 36
@@ -69,8 +95,27 @@ local function ToB36(n)
 end
 
 local function FromB36(s)
-    if type(s) ~= "string" or s == "" then return nil end
-    return tonumber(s, 36)
+    if type(s) ~= "string" or #s < 1 or #s > 10 then return nil end
+    if not s:match("^[0-9a-zA-Z]+$") then return nil end
+    local v = tonumber(s, 36)
+    if not v or v ~= v or v == math.huge or v < 0 then return nil end
+    return v
+end
+
+local function FromDecInt(s)
+    if type(s) ~= "string" or #s < 1 or #s > 6 then return nil end
+    if not s:match("^%d+$") then return nil end
+    return tonumber(s)
+end
+
+-- Pure-Lua 5.1 order-independent record hash (safe in 53-bit IEEE-754 doubles: 60466175 * 131 < 8e9).
+local function HashRec(id, rev)
+    local h = 5381
+    for i = 1, #id do
+        h = (h * 131 + id:byte(i)) % DIGEST_MOD
+    end
+    h = (h * 131 + ((rev or 0) % DIGEST_MOD)) % DIGEST_MOD
+    return h == 0 and 1 or h
 end
 
 local function Esc(s)
@@ -100,7 +145,8 @@ end
 
 local function DecodeClass(code)
     if not code or code == "" then return "" end
-    return CODE_TO_CLASS[code] or code:upper()
+    local tok = CODE_TO_CLASS[code] or code
+    return ns.NormalizeClassToken and ns.NormalizeClassToken(tok) or ""
 end
 
 local STATUS_TO_CODE = { yes = "y", maybe = "m", no = "n" }
@@ -155,11 +201,11 @@ local function DecodeSlot(str)
     local cid = FromB36(f[2])
     local rev = FromB36(f[3])
     local classToken = DecodeClass(f[4])
-    local level = tonumber(f[5])
+    local level = FromDecInt(f[5])
     local startTs = FromB36(f[6])
     local dur = FromB36(f[7])
-    local roles = tonumber(f[8])
-    local cats = tonumber(f[9])
+    local roles = FromDecInt(f[8])
+    local cats = FromDecInt(f[9])
     local instStr = f[10]
     local customText = Unesc(f[11])
     local deleted = (f[12] == "1")
@@ -171,6 +217,7 @@ local function DecodeSlot(str)
     if instStr and instStr ~= "" then
         for id in instStr:gmatch("[^,]+") do
             instances[#instances + 1] = id
+            if #instances >= 64 then break end
         end
     end
     return {
@@ -220,7 +267,7 @@ local function DecodeEvent(str)
     local eid = FromB36(f[2])
     local rev = FromB36(f[3])
     local classToken = DecodeClass(f[4])
-    local level = tonumber(f[5])
+    local level = FromDecInt(f[5])
     local instanceId = f[6]
     local title = Unesc(f[7])
     local startTs = FromB36(f[8])
@@ -283,9 +330,9 @@ local function DecodeRSVP(str)
     local player = f[3]
     local rev = FromB36(f[4])
     local classToken = DecodeClass(f[5])
-    local level = tonumber(f[6])
+    local level = FromDecInt(f[6])
     local status = CODE_TO_STATUS[f[7]]
-    local roles = tonumber(f[8])
+    local roles = FromDecInt(f[8])
     local deleted = (f[9] == "1")
     local updDelta = FromB36(f[10]) or 0
     if not (evAuthor and evAuthor ~= "" and eid and player and player ~= "" and rev and level and status and roles) then
@@ -309,10 +356,11 @@ end
 ---------------------------------------------------------------------------
 -- Outbound Queue (rate-limited, combat-safe, strict <= 250 bytes per frame)
 ---------------------------------------------------------------------------
-local function EnqueueRaw(msg, channel, target)
+local function EnqueueRaw(msg, channel, target, onSent)
     if ns.demoStore then return end -- /sw demo: sample data never leaves this client
+    local q = (channel == "WHISPER") and whisperQ or guildQ
     -- Sync replies are best effort: under flood, drop them rather than grow the queue forever.
-    if channel == "WHISPER" and #queue >= MAX_QUEUE_WHISPER then
+    if channel == "WHISPER" and QSize(whisperQ) >= MAX_QUEUE_WHISPER then
         Dbg("queue full, whisper to %q dropped", tostring(target))
         return
     end
@@ -327,45 +375,82 @@ local function EnqueueRaw(msg, channel, target)
         for idx = 1, total do
             local slice = msg:sub((idx - 1) * chunkMax + 1, idx * chunkMax)
             local frame = string.format("2P~%s~%d~%d~%s", idStr, idx, total, slice)
-            queue[#queue + 1] = { msg = frame, channel = channel, target = target, tries = 0 }
+            QPush(q, { msg = frame, channel = channel, target = target, tries = 0, onSent = (idx == total) and onSent or nil })
         end
     else
-        queue[#queue + 1] = { msg = msg, channel = channel, target = target, tries = 0 }
+        QPush(q, { msg = msg, channel = channel, target = target, tries = 0, onSent = onSent })
     end
+end
+
+-- Only failures that can never succeed on retry are dropped at once. Anything else (throttles,
+-- encounter lockdown, values added by future clients) keeps the bounded MAX_TRIES retries.
+local PERMANENT_SEND_ERRORS = {
+    "InvalidPrefix", "InvalidMessage", "InvalidChatType", "NotInGroup",
+    "TargetRequired", "InvalidChannel", "NotInGuild", "TargetOffline",
+}
+local function IsTransientSendError(result)
+    local E = Enum and Enum.SendAddonMessageResult
+    if E then
+        for _, key in ipairs(PERMANENT_SEND_ERRORS) do
+            if E[key] ~= nil and result == E[key] then return false end
+        end
+    end
+    return true
 end
 
 function Comm:Pump()
     local now = GetTime()
     tokens = math.min(MAX_TOKENS, tokens + (now - lastRefill))
     lastRefill = now
-    if #queue == 0 or tokens < 1 or (InCombatLockdown and InCombatLockdown()) then return end
-
-    local item = queue[1]
-    if item.channel == "GUILD" and not (IsInGuild and IsInGuild()) then
-        Dbg("not in a guild, GUILD frame dropped")
-        table.remove(queue, 1)
+    if (QSize(guildQ) == 0 and QSize(whisperQ) == 0) or tokens < 1 or (InCombatLockdown and InCombatLockdown()) then
         return
     end
+
+    -- Priority: drain live GUILD broadcasts before best-effort WHISPER sync dumps.
+    local q = QSize(guildQ) > 0 and guildQ or whisperQ
+    local item = QPeek(q)
+    if not item then return end
+
+    if item.channel == "GUILD" and not (IsInGuild and IsInGuild()) then
+        Dbg("not in a guild, GUILD frame dropped")
+        QPop(q)
+        return
+    end
+    if item.channel == "WHISPER" and item.target and ns:IsPlayerOnline(item.target) == false then
+        Dbg("peer %q offline, WHISPER frame dropped", tostring(item.target))
+        QPop(q)
+        return
+    end
+    if not (C_ChatInfo and C_ChatInfo.SendAddonMessage) then
+        QPop(q)
+        return
+    end
+
     local result = C_ChatInfo.SendAddonMessage(ns.PREFIX, item.msg, item.channel, item.target)
     local ok = result == nil or result == true or result == 0
         or (Enum and Enum.SendAddonMessageResult and result == Enum.SendAddonMessageResult.Success)
     if ok then
-        table.remove(queue, 1)
+        QPop(q)
         tokens = tokens - 1
         Dbg("sent %s -> %s (%d bytes)", item.msg:sub(1, 2), Where(item.channel, item.target), #item.msg)
+        if item.onSent then item.onSent() end
+    elseif not IsTransientSendError(result) then
+        Dbg("send PERMANENT error %s -> %s, result=%s (dropped)", item.msg:sub(1, 2),
+            Where(item.channel, item.target), tostring(result))
+        QPop(q)
     else
         item.tries = item.tries + 1
         tokens = 0
         Dbg("send FAILED %s -> %s, result=%s (try %d/%d)", item.msg:sub(1, 2),
             Where(item.channel, item.target), tostring(result), item.tries, MAX_TRIES)
         if item.tries >= MAX_TRIES then
-            table.remove(queue, 1)
+            QPop(q)
         end
     end
 end
 
 function Comm:QueueSize()
-    return #queue
+    return QSize(guildQ) + QSize(whisperQ)
 end
 
 if C_Timer and C_Timer.NewTicker then
@@ -420,12 +505,17 @@ function Comm:BroadcastRSVPs(list)
     end
 end
 
+-- My own records that reached me through a third party are never re-sent (see ApplySlot).
+local function Sendable(rec, owner)
+    return not (rec.viaRelay and owner == ns.me)
+end
+
 -- Per-owner summary across all 3 collections:
--- entry = { sRev, sCnt, eRev, eCnt, rRev, rCnt }
+-- entry = { sRev, sCnt, sDig, eRev, eCnt, eDig, rRev, rCnt, rDig }
 local function EnsureSummaryEntry(sum, owner)
     local e = sum[owner]
     if not e then
-        e = { sRev = 0, sCnt = 0, eRev = 0, eCnt = 0, rRev = 0, rCnt = 0 }
+        e = { sRev = 0, sCnt = 0, sDig = 0, eRev = 0, eCnt = 0, eDig = 0, rRev = 0, rCnt = 0, rDig = 0 }
         sum[owner] = e
     end
     return e
@@ -437,33 +527,37 @@ local function BuildSummary()
     if not store then return sum end
 
     for _, r in pairs(store.slots) do
-        local e = EnsureSummaryEntry(sum, r.author)
-        e.sCnt = e.sCnt + 1
-        if r.rev > e.sRev then e.sRev = r.rev end
+        if Sendable(r, r.author) then
+            local e = EnsureSummaryEntry(sum, r.author)
+            e.sCnt = e.sCnt + 1
+            if r.rev > e.sRev then e.sRev = r.rev end
+            e.sDig = (e.sDig + HashRec(r.id, r.rev)) % DIGEST_MOD
+        end
     end
     for _, ev in pairs(store.events) do
-        local e = EnsureSummaryEntry(sum, ev.author)
-        e.eCnt = e.eCnt + 1
-        if ev.rev > e.eRev then e.eRev = ev.rev end
+        if Sendable(ev, ev.author) then
+            local e = EnsureSummaryEntry(sum, ev.author)
+            e.eCnt = e.eCnt + 1
+            if ev.rev > e.eRev then e.eRev = ev.rev end
+            e.eDig = (e.eDig + HashRec(ev.id, ev.rev)) % DIGEST_MOD
+        end
     end
     for _, rv in pairs(store.rsvps) do
-        local e = EnsureSummaryEntry(sum, rv.player)
-        e.rCnt = e.rCnt + 1
-        if rv.rev > e.rRev then e.rRev = rv.rev end
+        if Sendable(rv, rv.player) then
+            local e = EnsureSummaryEntry(sum, rv.player)
+            e.rCnt = e.rCnt + 1
+            if rv.rev > e.rRev then e.rRev = rv.rev end
+            e.rDig = (e.rDig + HashRec(rv.id, rv.rev)) % DIGEST_MOD
+        end
     end
     return sum
 end
 
 function Comm:SendSummary(channel, target)
-    local now = GetTime()
-    if channel == "GUILD" then
-        globalSyncUntil = now + SYNC_WINDOW
-    elseif channel == "WHISPER" and target then
-        peerSyncUntil[target] = now + SYNC_WINDOW
-    end
-
+    local summary = BuildSummary()
     local buf = "2S"
-    for owner, e in pairs(BuildSummary()) do
+    local dbuf = "2D"
+    for owner, e in pairs(summary) do
         local enc = string.format("%s=%s.%d:%s.%d:%s.%d",
             owner,
             ToB36(e.sRev), e.sCnt,
@@ -474,11 +568,32 @@ function Comm:SendSummary(channel, target)
             buf = "2S"
         end
         buf = buf .. "~" .. enc
+
+        local denc = string.format("%s=%s.%s.%s", owner, ToB36(e.sDig), ToB36(e.eDig), ToB36(e.rDig))
+        if #dbuf + 1 + #denc > MAX_MSG and dbuf ~= "2D" then
+            EnqueueRaw(dbuf, channel, target)
+            dbuf = "2D"
+        end
+        dbuf = dbuf .. "~" .. denc
     end
     if buf ~= "2S" then
         EnqueueRaw(buf, channel, target)
     end
-    EnqueueRaw("2E", channel, target)
+    if dbuf ~= "2D" then
+        EnqueueRaw(dbuf, channel, target)
+    end
+    -- Arm SYNC_WINDOW when 2E is actually transmitted (not queued) so combat lockdown never expires it.
+    local function ArmSyncWindow()
+        local t = GetTime()
+        if channel == "GUILD" then
+            globalSyncUntil = math.max(globalSyncUntil, t + SYNC_WINDOW)
+            globalSyncCap = math.max(globalSyncCap, t + SYNC_WINDOW_MAX)
+        elseif channel == "WHISPER" and target then
+            peerSyncUntil[target] = math.max(peerSyncUntil[target] or 0, t + SYNC_WINDOW)
+            peerSyncCap[target] = math.max(peerSyncCap[target] or 0, t + SYNC_WINDOW_MAX)
+        end
+    end
+    EnqueueRaw("2E", channel, target, ArmSyncWindow)
 end
 
 local lastHello = -1000
@@ -489,9 +604,14 @@ function Comm:Hello(force)
         return
     end
     if not ns:GuildKey() then
+        if helloWaiting then return end
+        helloWaiting = true
         Dbg("hello delayed: guild name not available yet")
         if C_Timer and C_Timer.After then
-            C_Timer.After(5, function() Comm:Hello(force) end)
+            C_Timer.After(5, function()
+                helloWaiting = false
+                Comm:Hello(force)
+            end)
         end
         return
     end
@@ -526,36 +646,32 @@ end
 ---------------------------------------------------------------------------
 local function SortByRev(a, b) return a.rev < b.rev end
 
--- My own records that reached me through a third party are never re-sent (see ApplySlot).
-local function Sendable(rec, owner)
-    return not (rec.viaRelay and owner == ns.me)
-end
-
 function Comm:Reconcile(sender, theirs, fromGuild)
+    if ns.IS_FOREVER and not ns.meResolved then return end
     local store = ns:GuildStore()
     if not store then return end
 
-    -- One reconciliation per peer and channel per cooldown: an empty summary asks for a full
-    -- dump, and repeated requests must not queue dump after dump. A request inside the cooldown
-    -- is deferred to its end (only the latest one is kept), so legitimate resyncs still happen.
+    -- One reconciliation per peer per cooldown across channels: prevents dual GUILD+WHISPER
+    -- dump floods while still deferring legitimate resyncs to the end of the cooldown.
     local now = GetTime()
-    local rkey = sender .. "|" .. (fromGuild and "G" or "W")
+    local rkey = sender
     local last = lastReconcile[rkey]
     if last and now - last < RECONCILE_COOLDOWN then
         Dbg("summary from %q deferred (cooldown)", sender)
         local pend = pendingReconcile[rkey]
         if pend then
             pend.theirs = theirs
+            pend.fromGuild = pend.fromGuild or fromGuild
             return
         end
-        pendingReconcile[rkey] = { theirs = theirs }
+        pendingReconcile[rkey] = { theirs = theirs, fromGuild = fromGuild }
         if C_Timer and C_Timer.After then
             C_Timer.After(RECONCILE_COOLDOWN - (now - last), function()
                 local p = pendingReconcile[rkey]
                 pendingReconcile[rkey] = nil
                 if p then
                     lastReconcile[rkey] = nil
-                    Comm:Reconcile(sender, p.theirs, fromGuild)
+                    Comm:Reconcile(sender, p.theirs, p.fromGuild)
                 end
             end)
         end
@@ -574,7 +690,8 @@ function Comm:Reconcile(sender, theirs, fromGuild)
         local m = mine[r.author]
         local tRev = t and t.sRev or 0
         local tCnt = t and t.sCnt or 0
-        if Sendable(r, r.author) and (r.rev > tRev or (m and tCnt < m.sCnt)) then
+        local digDiff = t and t.sDig ~= nil and m and m.sDig ~= t.sDig
+        if Sendable(r, r.author) and (r.rev > tRev or (m and tCnt < m.sCnt) or digDiff) then
             slotsToSend[#slotsToSend + 1] = r
         end
     end
@@ -584,7 +701,8 @@ function Comm:Reconcile(sender, theirs, fromGuild)
         local m = mine[ev.author]
         local tRev = t and t.eRev or 0
         local tCnt = t and t.eCnt or 0
-        if Sendable(ev, ev.author) and (ev.rev > tRev or (m and tCnt < m.eCnt)) then
+        local digDiff = t and t.eDig ~= nil and m and m.eDig ~= t.eDig
+        if Sendable(ev, ev.author) and (ev.rev > tRev or (m and tCnt < m.eCnt) or digDiff) then
             eventsToSend[#eventsToSend + 1] = ev
         end
     end
@@ -594,7 +712,8 @@ function Comm:Reconcile(sender, theirs, fromGuild)
         local m = mine[rv.player]
         local tRev = t and t.rRev or 0
         local tCnt = t and t.rCnt or 0
-        if Sendable(rv, rv.player) and (rv.rev > tRev or (m and tCnt < m.rCnt)) then
+        local digDiff = t and t.rDig ~= nil and m and m.rDig ~= t.rDig
+        if Sendable(rv, rv.player) and (rv.rev > tRev or (m and tCnt < m.rCnt) or digDiff) then
             rsvpsToSend[#rsvpsToSend + 1] = rv
         end
     end
@@ -607,6 +726,7 @@ function Comm:Reconcile(sender, theirs, fromGuild)
         table.sort(rsvpsToSend, SortByRev)
 
         local function Dispatch()
+            if ns:IsPlayerOnline(sender) == false then return end
             -- Order matters: send slots & events before RSVPs so events exist before check-ins.
             SendBatch("2l", EncodeSlot, slotsToSend, "WHISPER", sender)
             SendBatch("2v", EncodeEvent, eventsToSend, "WHISPER", sender)
@@ -621,15 +741,15 @@ function Comm:Reconcile(sender, theirs, fromGuild)
         end
     end
 
-    -- If the sender has data we lack (higher rev or higher count), whisper our summary once.
+    -- If the sender has data we lack (higher rev, higher count, or different digest), whisper our summary once.
     if fromGuild then
         local needFromThem = false
         for owner, t in pairs(theirs) do
             local m = mine[owner]
             if not m
-                or m.sRev < t.sRev or m.sCnt < t.sCnt
-                or m.eRev < t.eRev or m.eCnt < t.eCnt
-                or m.rRev < t.rRev or m.rCnt < t.rCnt
+                or m.sRev < t.sRev or m.sCnt < t.sCnt or (t.sDig ~= nil and m.sDig ~= t.sDig)
+                or m.eRev < t.eRev or m.eCnt < t.eCnt or (t.eDig ~= nil and m.eDig ~= t.eDig)
+                or m.rRev < t.rRev or m.rCnt < t.rCnt or (t.rDig ~= nil and m.rDig ~= t.rDig)
             then
                 needFromThem = true
                 break
@@ -674,6 +794,18 @@ local function NoteOwnRelayed(sender, count)
     if C_Timer and C_Timer.After then C_Timer.After(2, Flush) else Flush() end
 end
 
+local function ExtendSyncWindowOnProgress(sender)
+    local now = GetTime()
+    if now <= globalSyncUntil and globalSyncUntil < globalSyncCap then
+        globalSyncUntil = math.min(globalSyncCap, math.max(globalSyncUntil, now + 20))
+    end
+    local pu = peerSyncUntil[sender]
+    local pc = peerSyncCap[sender]
+    if pu and pc and now <= pu and pu < pc then
+        peerSyncUntil[sender] = math.min(pc, math.max(pu, now + 20))
+    end
+end
+
 local function CleanupStaleChunks(now)
     for key, buf in pairs(chunkBuffers) do
         if now - buf.ts > CHUNK_TTL then
@@ -681,8 +813,14 @@ local function CleanupStaleChunks(now)
         end
     end
     for key, ps in pairs(partialSummary) do
-        if now - ps.ts > SUMMARY_TTL then
+        if now - ps.ts > SUMMARY_TTL or now - (ps.firstTs or ps.ts) > SUMMARY_TTL * 3 then
             partialSummary[key] = nil
+        end
+    end
+    for peer, untilTs in pairs(peerSyncUntil) do
+        if now > untilTs then
+            peerSyncUntil[peer] = nil
+            peerSyncCap[peer] = nil
         end
     end
 end
@@ -697,6 +835,15 @@ local RECORD_KINDS = {
 }
 
 function Comm:ProcessFrame(msg, channel, sender)
+    if msg == "2E" then
+        local key = sender .. "|" .. channel
+        local ps = partialSummary[key]
+        local theirs = ps and ps.sum or {}
+        partialSummary[key] = nil
+        self:Reconcile(sender, theirs, channel == "GUILD")
+        return
+    end
+    if #msg < 3 or msg:sub(3, 3) ~= "~" then return end
     local tag = msg:sub(1, 2)
     local body = msg:sub(4)
 
@@ -731,12 +878,13 @@ function Comm:ProcessFrame(msg, channel, sender)
         end
         Dbg("recv %s from %q via %s: %d applied, %d ignored%s", tag, sender, channel, applied, rejected,
             firstReason and (" (" .. tostring(firstReason) .. ")") or "")
+        if kind.relay and applied > 0 then ExtendSyncWindowOnProgress(sender) end
         if kind.relay then NoteOwnRelayed(sender, ownRelayed) end
         if changed then ns:Refresh() end
         return
     end
 
-    if tag == "2S" then
+    if tag == "2S" or tag == "2D" then
         -- Keyed per channel: a peer's GUILD hello and WHISPER reply can interleave; sharing
         -- one buffer made the second "2E" reconcile against an empty summary (full dump).
         local key = sender .. "|" .. channel
@@ -744,29 +892,48 @@ function Comm:ProcessFrame(msg, channel, sender)
         CleanupStaleChunks(now)
         local ps = partialSummary[key]
         if not ps then
-            ps = { ts = now, n = 0, sum = {} }
+            ps = { ts = now, firstTs = now, n = 0, sum = {} }
             partialSummary[key] = ps
+        else
+            ps.ts = now
         end
         local sum = ps.sum
-        for pair in body:gmatch("[^~]+") do
-            local owner, sR, sC, eR, eC, rR, rC = pair:match("^(.+)=([%w]+)%.(%d+):([%w]+)%.(%d+):([%w]+)%.(%d+)$")
-            if owner and not sum[owner] and ps.n >= MAX_SUMMARY_OWNERS then owner = nil end
-            if owner then
-                if not sum[owner] then ps.n = ps.n + 1 end
-                sum[owner] = {
-                    sRev = FromB36(sR) or 0, sCnt = tonumber(sC) or 0,
-                    eRev = FromB36(eR) or 0, eCnt = tonumber(eC) or 0,
-                    rRev = FromB36(rR) or 0, rCnt = tonumber(rC) or 0,
-                }
+        if tag == "2S" then
+            for pair in body:gmatch("[^~]+") do
+                local owner, sR, sC, eR, eC, rR, rC = pair:match("^(.+)=([%w]+)%.(%d+):([%w]+)%.(%d+):([%w]+)%.(%d+)$")
+                if owner and not sum[owner] and ps.n >= MAX_SUMMARY_OWNERS then owner = nil end
+                if owner then
+                    local e = sum[owner]
+                    if not e then
+                        ps.n = ps.n + 1
+                        e = {}
+                        sum[owner] = e
+                    end
+                    e.sRev = FromB36(sR) or 0
+                    e.sCnt = FromDecInt(sC) or 0
+                    e.eRev = FromB36(eR) or 0
+                    e.eCnt = FromDecInt(eC) or 0
+                    e.rRev = FromB36(rR) or 0
+                    e.rCnt = FromDecInt(rC) or 0
+                end
+            end
+        else -- "2D": optional per-owner digests from v0.7+ peers
+            for pair in body:gmatch("[^~]+") do
+                local owner, sD, eD, rD = pair:match("^(.+)=([%w]+)%.([%w]+)%.([%w]+)$")
+                if owner and not sum[owner] and ps.n >= MAX_SUMMARY_OWNERS then owner = nil end
+                if owner then
+                    local e = sum[owner]
+                    if not e then
+                        ps.n = ps.n + 1
+                        e = { sRev = 0, sCnt = 0, eRev = 0, eCnt = 0, rRev = 0, rCnt = 0 }
+                        sum[owner] = e
+                    end
+                    e.sDig = FromB36(sD)
+                    e.eDig = FromB36(eD)
+                    e.rDig = FromB36(rD)
+                end
             end
         end
-
-    elseif tag == "2E" then
-        local key = sender .. "|" .. channel
-        local ps = partialSummary[key]
-        local theirs = ps and ps.sum or {}
-        partialSummary[key] = nil
-        self:Reconcile(sender, theirs, channel == "GUILD")
     end
 end
 
@@ -777,7 +944,12 @@ function Comm:OnMessage(prefix, msg, channel, sender)
     sender = ns.Normalize(sender)
     if not sender or sender == ns.me then return end
     if ns.IsDebug() and not seenSenders[rawSender] then
+        if seenSendersCount >= MAX_SEEN_SENDERS then
+            wipe(seenSenders)
+            seenSendersCount = 0
+        end
         seenSenders[rawSender] = true
+        seenSendersCount = seenSendersCount + 1
         Dbg("first message from raw sender %q -> %q (me=%q, channel %s)",
             tostring(rawSender), sender, tostring(ns.me), tostring(channel))
     end

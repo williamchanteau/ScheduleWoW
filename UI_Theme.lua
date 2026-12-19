@@ -1,7 +1,6 @@
--- ScheduleWoW v0.3: Native modern WoW UI theme helpers, layout utilities, date/time helpers,
--- lane packing, scrollable containers, shared week grid (with guild heatmap), chips, toasts,
--- context menus, confirmation popups and a lightweight animation layer (AnimationGroups only,
--- no per-frame work; disabled by the "Animations" setting).
+-- ScheduleWoW v0.7: Native modern WoW UI theme helpers, layout utilities, date/time helpers,
+-- lane packing, scrollable containers, shared week grid (with smart guild heatmap & event markers),
+-- chips, toasts, context menus, confirmation popups and a lightweight animation layer.
 local _, ns = ...
 local L = ns.L
 
@@ -54,7 +53,13 @@ Theme.C = {
     SLOT_BG       = { 0.080, 0.320, 0.420, 0.94 },
     SLOT_BORDER   = { 0.320, 0.780, 0.920, 0.95 },
     GUILD_HEAT    = { 0.550, 0.640, 0.820 },
-    GROUP_OK      = { 0.300, 0.860, 0.420 },
+    -- Distinct teal-cyan for full-group readiness (never collides with green STATUS_YES event cards)
+    GROUP_OK      = { 0.240, 0.840, 0.900 },
+    EVENT_MARKER  = { 0.920, 0.740, 0.240 },
+    ONLINE        = { 0.300, 0.880, 0.420 },
+    OFFLINE       = { 0.480, 0.500, 0.560 },
+    DANGER_BG     = { 0.340, 0.110, 0.120, 0.94 },
+    DANGER_BD     = { 0.780, 0.280, 0.280, 0.92 },
 
     -- Event status colors
     STATUS_YES_BG   = { 0.090, 0.330, 0.170, 0.88 },
@@ -72,6 +77,7 @@ local C = Theme.C
 Theme.HEX = {
     CYAN = "5ce1e6", MUTED = "9ca3b0", DIM = "9096a4", ANY = "88d8ff", GOLD = "ffd100",
     WHITE = "ffffff", YES = "62f080", MAYBE = "ffcf55", NO = "ff8989", NONE = "adc2e8",
+    ONLINE = "4de06a", OFFLINE = "7c8290",
 }
 
 function Theme.Color(key, text)
@@ -608,7 +614,10 @@ function Theme.Chip(parent, text, w, h, onClick, justify)
             b.txt:SetJustifyH("LEFT")
             b.txt:SetWordWrap(false)
         else
-            b.txt:SetPoint("CENTER", dx, dy)
+            b.txt:SetPoint("LEFT", 4 + dx, dy)
+            b.txt:SetPoint("RIGHT", -4 + dx, dy)
+            b.txt:SetJustifyH("CENTER")
+            b.txt:SetWordWrap(false)
         end
     end
     PlaceText(0, 0)
@@ -647,6 +656,26 @@ function Theme.SetChipActive(b, active, borderColor, fillColor)
     end
 end
 
+-- Distinct secondary ("Cancel") and danger ("Delete") buttons for clear modal CTA hierarchy.
+function Theme.SecondaryButton(parent, text, w, h, onClick)
+    local b = Theme.Chip(parent, text, w or 84, h or 24, onClick)
+    b.txt:SetTextColor(0.85, 0.87, 0.92)
+    return b
+end
+
+-- Native WoW red panel button (same look as "Edit" / "Save"); the action stays behind a confirmation.
+function Theme.DangerButton(parent, text, w, h, onClick)
+    local b = Theme.SmallButton(parent, text, w or 96, h or 24)
+    if (h or 24) >= 24 then
+        -- Dialog footers: same font as the native Save button next to it.
+        b:SetNormalFontObject("GameFontNormal")
+        b:SetHighlightFontObject("GameFontHighlight")
+        b:SetDisabledFontObject("GameFontDisable")
+    end
+    if onClick then b:SetScript("OnClick", onClick) end
+    return b
+end
+
 ---------------------------------------------------------------------------
 -- Toast (transient message with optional action, e.g. "Deleted - Undo")
 ---------------------------------------------------------------------------
@@ -669,6 +698,8 @@ function Theme.CreateToast(parent)
     t.stripe:SetPoint("BOTTOMLEFT", 1, 1)
     t.txt = Theme.Font(t, "GameFontHighlight")
     t.txt:SetPoint("LEFT", 12, 0)
+    t.txt:SetJustifyH("LEFT")
+    t.txt:SetWordWrap(false)
     t.action = Theme.Chip(t, "", 70, 20)
     t.action:SetPoint("RIGHT", -5, 0)
     t:EnableMouse(true)
@@ -682,42 +713,74 @@ function Theme.CreateToast(parent)
         AddMove(g, 0, 10, 0.20, 2)
         t.hold = AddAlpha(g, 1, 1, 3.5, 3)
         AddAlpha(g, 1, 0, 0.30, 4)
-        g:SetScript("OnFinished", function() t:Hide() end)
+        g:SetScript("OnFinished", function()
+            if not t._hovered then t:Hide() end
+        end)
     end
     t.anim = g
     t.token = 0
+    t._hovered = false
+    t._hold = 3.5
+
+    local function ScheduleHide(selfT, delay)
+        selfT.token = selfT.token + 1
+        local myToken = selfT.token
+        if C_Timer and C_Timer.After then
+            C_Timer.After(delay, function()
+                if selfT.token == myToken and not selfT._hovered then selfT:Hide() end
+            end)
+        end
+    end
+
+    Theme.HoverGroup(t, function(selfT)
+        selfT._hovered = true
+        if selfT.anim then selfT.anim:Stop() end
+        selfT:SetAlpha(1)
+    end, function(selfT)
+        selfT._hovered = false
+        if selfT:IsShown() then ScheduleHide(selfT, 1.5) end
+    end, { t.action })
 
     function t:ShowMessage(msg, kind, actionText, actionFn)
         self.token = self.token + 1
         local myToken = self.token
         local col = TOAST_KIND[kind or "info"] or C.CYAN
         Theme.SetTexColor(self.stripe, col, 1)
+        self.txt:SetWidth(0)
         self.txt:SetText(msg or "")
-        local w = (self.txt:GetStringWidth() or 200) + 28
+        local actionW = 0
         if actionText and actionFn then
             self.action.txt:SetText(actionText)
-            self.action:SetWidth(math.max(60, (self.action.txt:GetStringWidth() or 40) + 20))
+            actionW = math.max(60, (self.action.txt:GetStringWidth() or 40) + 20)
+            self.action:SetWidth(actionW)
             self.action:SetScript("OnClick", function()
+                self._hovered = false
                 self:Hide()
                 actionFn()
             end)
             self.action:Show()
-            w = w + self.action:GetWidth() + 10
+            actionW = actionW + 10
         else
             self.action:Hide()
         end
-        self:SetWidth(math.max(160, w))
+        local maxTextW = 460 - actionW - 28
+        local textW = math.min(maxTextW, self.txt:GetStringWidth() or 200)
+        self.txt:SetWidth(textW + 4)
+        local w = textW + 28 + actionW
+        self:SetWidth(math.max(160, math.min(460, w)))
         local hold = actionText and 6 or 3.5
+        self._hold = hold
+        self:SetAlpha(1)
         self:Show()
-        if self.anim and Theme.Motion() then
+        if self.anim and Theme.Motion() and not self._hovered then
             self.hold:SetDuration(hold)
             self.anim:Stop()
             self.anim:Play()
-        else
+        elseif not self._hovered then
             if self.anim then self.anim:Stop() end
             if C_Timer and C_Timer.After then
                 C_Timer.After(hold, function()
-                    if self.token == myToken then self:Hide() end
+                    if self.token == myToken and not self._hovered then self:Hide() end
                 end)
             end
         end
@@ -741,8 +804,8 @@ function Theme.Confirm(text, onAccept)
     if not StaticPopupDialogs.SCHEDULEWOW_CONFIRM then
         StaticPopupDialogs.SCHEDULEWOW_CONFIRM = {
             text = "%s",
-            button1 = YES or "Yes",
-            button2 = NO or "No",
+            button1 = L.YES_BTN or YES or "Yes",
+            button2 = L.NO_BTN or NO or "No",
             OnAccept = function(_, data)
                 if data and data.fn then data.fn() end
             end,
@@ -752,6 +815,10 @@ function Theme.Confirm(text, onAccept)
             showAlert = true,
             preferredIndex = 3,
         }
+    else
+        -- Keep labels aligned with /sw lang overrides.
+        StaticPopupDialogs.SCHEDULEWOW_CONFIRM.button1 = L.YES_BTN or YES or "Yes"
+        StaticPopupDialogs.SCHEDULEWOW_CONFIRM.button2 = L.NO_BTN or NO or "No"
     end
     local ok, popup = pcall(StaticPopup_Show, "SCHEDULEWOW_CONFIRM", text, nil, { fn = onAccept })
     if ok and popup then return true end
@@ -834,12 +901,14 @@ end
 -- mutates UISpecialFrames mid-pass nor lets the owner close in the same Esc press.
 ---------------------------------------------------------------------------
 local function RemoveSpecial(name)
+    if InCombatLockdown and InCombatLockdown() then return end
     for i = #UISpecialFrames, 1, -1 do
         if UISpecialFrames[i] == name then table.remove(UISpecialFrames, i) end
     end
 end
 
 local function AddSpecial(name)
+    if InCombatLockdown and InCombatLockdown() then return end
     for _, n in ipairs(UISpecialFrames) do
         if n == name then return end
     end
@@ -972,12 +1041,13 @@ function Theme.CreateMainWindow(name, titleText, w, h)
         elseif frame.TitleText then
             frame.TitleText:SetText(titleText)
         end
-        if frame.SetPortraitToAsset then
-            frame:SetPortraitToAsset(Theme.ICON.CLOCK)
+        local portraitTex = ns.LOGO or Theme.ICON.CLOCK
+        if frame.PortraitContainer and frame.PortraitContainer.portrait and frame.PortraitContainer.portrait.SetTexture then
+            frame.PortraitContainer.portrait:SetTexture(portraitTex)
+        elseif frame.SetPortraitToAsset then
+            frame:SetPortraitToAsset(portraitTex)
         elseif frame.portrait and frame.portrait.SetTexture then
-            frame.portrait:SetTexture(Theme.ICON.CLOCK)
-        elseif SetPortraitToTexture and frame.PortraitContainer and frame.PortraitContainer.portrait then
-            SetPortraitToTexture(frame.PortraitContainer.portrait, Theme.ICON.CLOCK)
+            frame.portrait:SetTexture(portraitTex)
         end
         if frame.Inset then
             frame.Inset:Hide()
@@ -1034,13 +1104,13 @@ function Theme.CreateDialog(name, parent, titleText, w, h)
         dlg.TitleText:SetPoint("TOP", 0, -10)
     else
         local hasNineSlice = EnsureNineSlice(dlg, "BasicFrameTemplateWithInset")
-        if dlg.InsetBg then
-            dlg.InsetBg:SetAlpha(0.92)
-        elseif not dlg.Bg then
-            local bg = Theme.Tex(dlg, "BACKGROUND", C.BG_DARK, 0.96, -8)
-            bg:SetPoint("TOPLEFT", 3, -22)
-            bg:SetPoint("BOTTOMRIGHT", -3, 3)
-        end
+        -- Hide Blizzard's noisy marble/rock backdrop so modals match the matte main window.
+        if dlg.Bg then dlg.Bg:Hide() end
+        if dlg.InsetBg then dlg.InsetBg:Hide() end
+        local bg = Theme.Tex(dlg, "BACKGROUND", C.BG_DARK, 0.97, -4)
+        bg:SetPoint("TOPLEFT", 4, -22)
+        bg:SetPoint("BOTTOMRIGHT", -4, 4)
+        dlg.darkBg = bg
         if not hasNineSlice and dlg.TopBorder == nil and dlg.TopLeftCorner == nil then
             Theme.Border(dlg, C.BORDER, 0.92)
         end
@@ -1062,7 +1132,17 @@ function Theme.CreateDialog(name, parent, titleText, w, h)
     dlg:EnableMouse(true)
     dlg:RegisterForDrag("LeftButton")
     dlg:SetScript("OnDragStart", dlg.StartMoving)
-    dlg:SetScript("OnDragStop", dlg.StopMovingOrSizing)
+    -- Re-anchor by TOPLEFT after drag so dynamic height changes expand downward without jumping up.
+    dlg:SetScript("OnDragStop", function(selfDlg)
+        selfDlg:StopMovingOrSizing()
+        -- GetLeft/GetTop and SetPoint offsets share the dialog's own (scaled) coordinate space;
+        -- UIParent's BOTTOMLEFT is the screen origin in every scale, so this stays exact at any UI scale.
+        local l, t = selfDlg:GetLeft(), selfDlg:GetTop()
+        if l and t and UIParent then
+            selfDlg:ClearAllPoints()
+            selfDlg:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", l, t)
+        end
+    end)
     local owner = (parent and parent ~= UIParent) and parent or nil
     dlg._escName = name
     dlg:SetScript("OnShow", function(self)
@@ -1544,9 +1624,10 @@ function Theme.CreateWeekGrid(parent, opts)
     -- Fade-out ghosts for deleted items
     g.fxFree = {}
 
-    -- Guild heat segments
+    -- Guild heat segments, full-group bands, and scheduled event markers
     g.heatPool = Theme.Pool(function() return g:CreateHeatSegment() end)
     g.groupPool = Theme.Pool(function() return g:CreateGroupBand() end)
+    g.eventMarkerPool = Theme.Pool(function() return g:CreateEventMarker() end)
     return g
 end
 
@@ -1740,10 +1821,10 @@ function Grid:SetHint(text)
 end
 
 function Grid:UpdateTimeOverlays(days, now, today, selectedDay)
-    if self.coveredHour then
-        self.coveredHour:Show()
-        self.coveredHour = nil
+    if self.coveredHours then
+        for _, lbl in ipairs(self.coveredHours) do lbl:Show() end
     end
+    self.coveredHours = {}
     self.nowLine:Hide()
     self.nowGlow:Hide()
     self.nowDot:Hide()
@@ -1778,9 +1859,13 @@ function Grid:UpdateTimeOverlays(days, now, today, selectedDay)
                 self.nowLabel:SetText((Theme.HM(now):gsub("m$", "")))
             end
             local hour = math.floor(labelY / HOUR_H)
-            if labelY - hour * HOUR_H < 22 then
-                self.coveredHour = self.hourLabels[hour]
-                self.coveredHour:Hide()
+            if self.hourLabels[hour] and labelY - hour * HOUR_H < 20 then
+                self.hourLabels[hour]:Hide()
+                self.coveredHours[#self.coveredHours + 1] = self.hourLabels[hour]
+            end
+            if self.hourLabels[hour + 1] and (hour + 1) * HOUR_H - labelY < 14 then
+                self.hourLabels[hour + 1]:Hide()
+                self.coveredHours[#self.coveredHours + 1] = self.hourLabels[hour + 1]
             end
             self.nowLine:Show()
             self.nowGlow:Show()
@@ -1902,17 +1987,32 @@ function Grid:CreateHeatSegment()
         local d = selfSeg.data
         Theme.HoverIn(selfSeg.hl)
         GameTooltip:SetOwner(selfSeg, "ANCHOR_RIGHT")
-        GameTooltip:AddLine(string.format("%s - %s : %d %s",
+        GameTooltip:AddLine(string.format(L.HEAT_HEADER_FMT,
             Theme.HM(d.startTs), Theme.HM(d.endTs), d.n, L.AVAILABLE), 1, 0.82, 0)
         GameTooltip:AddLine(Theme.RoleCountsIcons(d.roleCounts, 12), 0.9, 0.95, 1)
         if d.full then
-            GameTooltip:AddLine(L.FULL_GROUP, C.GROUP_OK[1], C.GROUP_OK[2], C.GROUP_OK[3])
+            local fullText = (d.target == 20 and L.FULL_GROUP_20)
+                or (d.target == 10 and L.FULL_GROUP_10)
+                or L.FULL_GROUP_5
+            GameTooltip:AddLine(fullText, C.GROUP_OK[1], C.GROUP_OK[2], C.GROUP_OK[3])
         end
+        -- Deduplicate authors with multiple overlapping slots and cap to 12 lines so large guilds never overflow.
+        local shownAuthors, shownCount, totalAuthors = {}, 0, 0
         for _, r in ipairs(d.list) do
-            local name = ns.FormatPlayerName(r.author, r.class, r.level)
-            local icons = (r.roles or 0) > 0 and (ns.RoleIconsInline(r.roles, 12) .. " ") or ""
-            local info = ns.Instances:FormatSlotSummary(r.cats, r.instances, r.customText, true)
-            GameTooltip:AddLine(string.format("%s%s  (%s)", icons, name, info), 1, 1, 1, true)
+            if not shownAuthors[r.author] then
+                shownAuthors[r.author] = true
+                totalAuthors = totalAuthors + 1
+                if shownCount < 12 then
+                    shownCount = shownCount + 1
+                    local name = ns.FormatPlayerName(r.author, r.class, r.level)
+                    local icons = (r.roles or 0) > 0 and (ns.RoleIconsInline(r.roles, 12) .. " ") or ""
+                    local info = ns.Instances:FormatSlotSummary(r.cats, r.instances, r.customText, true)
+                    GameTooltip:AddLine(string.format("%s%s  (%s)", icons, name, info), 1, 1, 1, true)
+                end
+            end
+        end
+        if totalAuthors > shownCount then
+            GameTooltip:AddLine(string.format(L.HEAT_MORE, totalAuthors - shownCount), 0.72, 0.78, 0.88)
         end
         if g.opts.heatHint then GameTooltip:AddLine(g.opts.heatHint, 0.6, 0.65, 0.72) end
         GameTooltip:Show()
@@ -1924,15 +2024,15 @@ function Grid:CreateHeatSegment()
     return s
 end
 
--- "Full group possible" overlay: green outline over runs where guildmates can form a group.
+-- "Full group possible" overlay: teal-cyan outline + target badge (5p/10p/20p), distinct from green events.
 function Grid:CreateGroupBand()
     local b = CreateFrame("Frame", nil, self.content)
     b:SetFrameLevel(self.baseLevel + 5) -- above the heat, below slots and event cards
     b:EnableMouse(false)                -- heat segments underneath keep tooltip / click / drag
-    b.fill = Theme.Tex(b, "BACKGROUND", C.GROUP_OK, 0.07)
+    b.fill = Theme.Tex(b, "BACKGROUND", C.GROUP_OK, 0.06)
     b.fill:SetAllPoints()
     local function Edge(p1, p2, horizontal)
-        local t = Theme.Tex(b, "BORDER", C.GROUP_OK, 0.85)
+        local t = Theme.Tex(b, "BORDER", C.GROUP_OK, 0.82)
         t:SetPoint(p1)
         t:SetPoint(p2)
         if horizontal then t:SetHeight(1) else t:SetWidth(1) end
@@ -1947,13 +2047,78 @@ function Grid:CreateGroupBand()
     return b
 end
 
--- Theme.GROUP_NEEDS: one tank, one healer, three damage dealers (a 5-player dungeon group).
-Theme.GROUP_NEEDS = { ns.ROLE_TANK, ns.ROLE_HEAL, ns.ROLE_DPS, ns.ROLE_DPS, ns.ROLE_DPS }
+-- Subtle gold stripe on the right edge of the Availability grid showing scheduled guild events.
+function Grid:CreateEventMarker()
+    local m = CreateFrame("Button", nil, self.content)
+    m:SetFrameLevel(self.baseLevel + 11)
+    m:SetWidth(4)
+    m.bar = Theme.Tex(m, "ARTWORK", C.EVENT_MARKER, 0.85)
+    m.bar:SetAllPoints()
+    m.hl = Theme.Tex(m, "OVERLAY", { 1, 1, 1 }, 0.35)
+    m.hl:SetAllPoints()
+    m.hl:SetAlpha(0)
+    m:SetScript("OnEnter", function(selfM)
+        Theme.HoverIn(selfM.hl)
+        local ev = selfM.ev
+        if not ev then return end
+        GameTooltip:SetOwner(selfM, "ANCHOR_RIGHT")
+        GameTooltip:AddLine(L.EVENT_MARKER_TIP, C.GOLD[1], C.GOLD[2], C.GOLD[3])
+        GameTooltip:AddLine(ns.GetEventTitle(ev), 1, 1, 1)
+        GameTooltip:AddLine(Theme.HM(ev.startTs) .. " - " .. Theme.HM(ev.endTs), 0.85, 0.88, 0.94)
+        GameTooltip:Show()
+    end)
+    m:SetScript("OnLeave", function(selfM)
+        Theme.HoverOut(selfM.hl)
+        GameTooltip:Hide()
+    end)
+    m:SetScript("OnClick", function(selfM)
+        if selfM.ev and ns.UI and ns.EventsUI then
+            ns.UI:SelectTab(2)
+            ns.EventsUI:SelectEvent(selfM.ev.id)
+        end
+    end)
+    return m
+end
 
--- True when distinct players (role bitmasks) can fill every seat of GROUP_NEEDS,
+function Grid:RenderEventMarkers(days, events)
+    Theme.ReleaseAll(self.eventMarkerPool)
+    if not events then return end
+    for i = 1, #days do
+        local d0 = days[i]
+        local d1 = Theme.AddDays(d0, 1)
+        local len = d1 - d0
+        for _, ev in pairs(events) do
+            if not ev.deleted and ev.startTs < d1 and ev.endTs > d0 then
+                local s = math.max(ev.startTs, d0)
+                local e = math.min(ev.endTs, d1)
+                local y0 = (s - d0) / len * CONTENT_H
+                local y1 = (e - d0) / len * CONTENT_H
+                local m = Theme.Acquire(self.eventMarkerPool)
+                m.ev = ev
+                m:ClearAllPoints()
+                m:SetPoint("TOPRIGHT", self.cols[i], "TOPRIGHT", -1, -y0)
+                m:SetSize(4, math.max(8, y1 - y0))
+            end
+        end
+    end
+end
+
+-- Target compositions for "full group possible" detection:
+--   5p:  1 Tank, 1 Heal, 3 DPS
+--   10p: 2 Tanks, 2 Heals, 6 DPS
+--   20p: 2 Tanks, 4 Heals, 14 DPS
+local T, H, D = ns.ROLE_TANK, ns.ROLE_HEAL, ns.ROLE_DPS
+Theme.GROUP_NEEDS = { T, H, D, D, D }
+Theme.GROUP_NEEDS_BY_SIZE = {
+    [5]  = Theme.GROUP_NEEDS,
+    [10] = { T, T, H, H, D, D, D, D, D, D },
+    [20] = { T, T, H, H, H, H, D, D, D, D, D, D, D, D, D, D, D, D, D, D },
+}
+
+-- True when distinct players (role bitmasks) can fill every seat of the target composition,
 -- each player taking one seat (bipartite matching, augmenting paths).
-function Theme.CanFormGroup(rolesList)
-    local needs = Theme.GROUP_NEEDS
+function Theme.CanFormGroup(rolesList, targetSize)
+    local needs = Theme.GROUP_NEEDS_BY_SIZE[targetSize] or Theme.GROUP_NEEDS
     if #rolesList < #needs then return false end
     local owner = {} -- seat index -> player index
     local function Try(p, seen)
@@ -1999,10 +2164,29 @@ local function SlotsSignature(slots)
     return n, dn, sum, max
 end
 
+function Theme.MatchesLevelFilter(slotLevel, filterLevel, myLevel)
+    if not filterLevel or filterLevel == "all" then return true end
+    local lvl = tonumber(slotLevel) or 0
+    if filterLevel == "60" then return lvl >= 58 end
+    if filterLevel == "near" then
+        if lvl <= 0 then return true end
+        local meLvl = tonumber(myLevel) or (UnitLevel and tonumber(UnitLevel("player"))) or 60
+        return math.abs(lvl - meLvl) <= 6
+    end
+    return true
+end
+
 -- Groups the live slots of the shown week into 15-minute runs with the same set of players.
--- Returns the segment records (pure data, no widgets) and the per-day distinct player counts.
-local function ComputeHeat(days, slots, exclude)
+-- Respects optional filterRole, filterCat, filterLevel, and groupTarget (5 / 10 / 20).
+local function ComputeHeat(days, slots, cfg)
     local Q = ns.QUARTER
+    local exclude = cfg.exclude
+    local filterRole = cfg.filterRole or 0
+    local filterCat = cfg.filterCat or 0
+    local filterLevel = cfg.filterLevel or "all"
+    local myLevel = cfg.myLevel or (UnitLevel and tonumber(UnitLevel("player"))) or 60
+    local groupTarget = cfg.groupTarget or 5
+
     local segs, perDay = {}, {}
     for i = 1, #days do
         local d0 = days[i]
@@ -2012,17 +2196,22 @@ local function ComputeHeat(days, slots, exclude)
         local quarters, authors, nAuthors = {}, {}, 0
         for _, r in pairs(slots) do
             if not r.deleted and r.startTs < d1 and r.endTs > d0 and r.author ~= exclude then
-                if not authors[r.author] then
-                    authors[r.author] = true
-                    nAuthors = nAuthors + 1
-                end
-                local s = math.max(r.startTs, d0)
-                local e = math.min(r.endTs, d1)
-                local q0 = math.floor((s - d0) / Q)
-                local q1 = math.min(nq - 1, math.ceil((e - d0) / Q) - 1)
-                for q = q0, q1 do
-                    quarters[q] = quarters[q] or {}
-                    table.insert(quarters[q], r)
+                local roleOk = (filterRole == 0) or ns.HasBit(r.roles, filterRole)
+                local catOk = (filterCat == 0) or ns.HasBit(r.cats, filterCat)
+                local lvlOk = Theme.MatchesLevelFilter(r.level, filterLevel, myLevel)
+                if roleOk and catOk and lvlOk then
+                    if not authors[r.author] then
+                        authors[r.author] = true
+                        nAuthors = nAuthors + 1
+                    end
+                    local s = math.max(r.startTs, d0)
+                    local e = math.min(r.endTs, d1)
+                    local q0 = math.floor((s - d0) / Q)
+                    local q1 = math.min(nq - 1, math.ceil((e - d0) / Q) - 1)
+                    for q = q0, q1 do
+                        quarters[q] = quarters[q] or {}
+                        table.insert(quarters[q], r)
+                    end
                 end
             end
         end
@@ -2066,7 +2255,8 @@ local function ComputeHeat(days, slots, exclude)
                     y1 = (q2 + 1) * Q / len * CONTENT_H,
                     n = n,
                     roleCounts = roleCounts,
-                    full = Theme.CanFormGroup(rolesList),
+                    target = groupTarget,
+                    full = Theme.CanFormGroup(rolesList, groupTarget),
                     list = list,
                 }
                 q = q2 + 1
@@ -2085,13 +2275,15 @@ local function HeatLevel(n)
     return 1
 end
 
--- Draws guild availability density per 15-min run, plus a green outline where a full
--- group (Theme.GROUP_NEEDS) is possible. cfg:
---   exclude  author to skip (yourself on the Availability tab)
---   maxAlpha heat tint ceiling
+-- Draws guild availability density per 15-min run, plus a teal-cyan outline where a full
+-- group (5p / 10p / 20p) is possible. cfg:
+--   exclude      optional author to skip
+--   maxAlpha     heat tint ceiling
+--   filterRole   optional role bitmask filter (0 = all)
+--   filterCat    optional category bitmask filter (0 = all)
+--   filterLevel  "all" | "near" | "60"
+--   groupTarget  5 | 10 | 20 (default 5)
 --   isNew(rec) -> true flashes the segment once
--- Segments are cached per (week start, slot fingerprint, exclude) so refreshes that did not
--- touch the slots only re-apply the widgets; tooltip text is built lazily on hover.
 -- Returns per-day distinct player counts (header badges).
 function Grid:RenderHeat(days, slots, cfg)
     Theme.ReleaseAll(self.heatPool)
@@ -2100,13 +2292,24 @@ function Grid:RenderHeat(days, slots, cfg)
     if not slots then return perDay end
     cfg = cfg or {}
 
+    local fRole = cfg.filterRole or 0
+    local fCat = cfg.filterCat or 0
+    local fLvl = cfg.filterLevel or "all"
+    local gTarget = cfg.groupTarget or 5
+    local myLvl = (fLvl == "near") and ((UnitLevel and tonumber(UnitLevel("player"))) or 60) or 0
     local n, dn, sum, max = SlotsSignature(slots)
     local cache = self.heatCache
     if not (cache and cache.first == days[1] and cache.last == days[#days] and cache.exclude == cfg.exclude
+        and cache.fRole == fRole and cache.fCat == fCat and cache.fLvl == fLvl
+        and cache.myLvl == myLvl and cache.gTarget == gTarget
         and cache.n == n and cache.dn == dn and cache.sum == sum and cache.max == max) then
-        local segs, counts = ComputeHeat(days, slots, cfg.exclude)
+        local segs, counts = ComputeHeat(days, slots, {
+            exclude = cfg.exclude, filterRole = fRole, filterCat = fCat,
+            filterLevel = fLvl, myLevel = myLvl, groupTarget = gTarget,
+        })
         cache = {
             first = days[1], last = days[#days], exclude = cfg.exclude,
+            fRole = fRole, fCat = fCat, fLvl = fLvl, myLvl = myLvl, gTarget = gTarget,
             n = n, dn = dn, sum = sum, max = max, segs = segs, perDay = counts,
         }
         self.heatCache = cache
@@ -2141,6 +2344,7 @@ function Grid:RenderHeat(days, slots, cfg)
 
     -- Merge back-to-back "full group" runs of the same day into one outlined band.
     local band
+    local bandLabel = string.format(L.PLAYERS_SHORT, gTarget) .. " " .. ns.RoleIconsInline(ns.ALL_ROLES, 10)
     local function FlushBand()
         if not band then return end
         local b = Theme.Acquire(self.groupPool)
@@ -2148,6 +2352,7 @@ function Grid:RenderHeat(days, slots, cfg)
         b:SetPoint("TOPLEFT", self.cols[band.dayIndex], "TOPLEFT", 1, -band.y0)
         local h = math.max(3, band.y1 - band.y0)
         b:SetSize(DAY_W - 1, h)
+        b.icons:SetText(bandLabel)
         b.icons:SetShown(h >= 16)
         band = nil
     end

@@ -1,12 +1,12 @@
--- ScheduleWoW v0.2: Core data model, v0.1->v0.2 migration, CRUD, conditional merge,
--- automatic pruning, player metadata, class colors, and raid-aware group invitation.
+-- ScheduleWoW v0.7: Core data model, v0.1->v0.2 migration, CRUD, conditional merge,
+-- automatic pruning, player metadata, class colors, online tracking, sharing, and safe group invites.
 local ADDON, ns = ...
 local L = ns.L
 
-ns.VERSION = "0.6.0"
+ns.VERSION = "0.7.0"
 ns.SCHEMA_VERSION = 2
 ns.PREFIX = "SchedWoW" -- Addon message prefix (max 16 chars)
-ns.LOGO = "Interface\\AddOns\\" .. ADDON .. "\\Media\\Logo" -- 64x64 TGA (addon list, minimap button)
+ns.LOGO = "Interface\\AddOns\\" .. ADDON .. "\\Media\\Logo" -- 128x128 circular TGA crest (portrait, minimap, addon list)
 
 -- Activity categories bitmask
 ns.CAT_EXP = 1
@@ -83,6 +83,8 @@ ns.MAX_RELAY_REV_SKEW = 300
 ns.MAX_SLOTS_PER_AUTHOR = 300
 ns.MAX_EVENTS_PER_AUTHOR = 60
 ns.MAX_RSVPS_PER_PLAYER = 200
+ns.MAX_OWNER_LEN = 64
+ns.MAX_GUILD_AUTHORS = 1000 -- relayed records only (WoW guilds cap at 1000 members)
 ns.MAX_CUSTOM_TEXT = 40
 ns.MAX_TITLE_LEN = 40
 ns.MAX_NOTE_LEN = 100
@@ -90,6 +92,28 @@ ns.MAX_NOTE_LEN = 100
 ns.MAX_EVENT_INSTANCES = 4
 
 local VALID_RSVP_STATUS = { yes = true, maybe = true, no = true }
+
+ns.VALID_CLASSES = {
+    WARRIOR = true, PALADIN = true, HUNTER = true, ROGUE = true,
+    PRIEST = true, DEATHKNIGHT = true, SHAMAN = true, MAGE = true,
+    WARLOCK = true, MONK = true, DRUID = true, DEMONHUNTER = true, EVOKER = true,
+}
+
+function ns.NormalizeClassToken(tok)
+    if type(tok) ~= "string" or tok == "" then return "" end
+    local u = tok:upper()
+    return ns.VALID_CLASSES[u] and u or ""
+end
+
+function ns.IsFiniteInt(v)
+    return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge and v == math.floor(v)
+end
+
+function ns.ValidOwnerName(name)
+    if type(name) ~= "string" or name == "" or #name > ns.MAX_OWNER_LEN then return false end
+    if name:find("[|~^=%z\1-\31\127]") then return false end
+    return true
+end
 
 local FALLBACK_CLASS_COLORS = {
     WARRIOR     = { 0.78, 0.61, 0.43 },
@@ -115,6 +139,14 @@ ns.IS_FOREVER = interface >= 16000 and interface < 20000
 ---------------------------------------------------------------------------
 function ns.Print(msg)
     print("|cffd4a74aScheduleWoW|r : " .. tostring(msg))
+end
+
+-- Prints to chat and also pops an in-window toast when the planner is open (so messages are not hidden behind it).
+function ns.Feedback(msg, kind)
+    ns.Print(msg)
+    if ns.UI and ns.UI.toast and ns.UI.frame and ns.UI.frame:IsShown() then
+        ns.UI.toast:ShowMessage(msg, kind or "info")
+    end
 end
 
 -- Sync diagnostics (/sw debug): off by default, kept across /reload so login traffic is visible.
@@ -148,7 +180,7 @@ function ns.PrimaryRoleBit(rolesMask)
     return 0
 end
 
--- UTF-8 safe truncation to maxChars codepoints.
+-- UTF-8 safe truncation to maxChars codepoints (drops incomplete trailing multibyte bytes).
 function ns.TruncateUTF8(str, maxChars)
     if type(str) ~= "string" then return "" end
     if not maxChars or maxChars <= 0 then return "" end
@@ -158,15 +190,22 @@ function ns.TruncateUTF8(str, maxChars)
             return str:sub(1, i - 1)
         end
         local b = str:byte(i)
+        local step
         if b < 128 then
-            i = i + 1
+            step = 1
+        elseif b < 192 then
+            return str:sub(1, i - 1) -- stray continuation byte
         elseif b < 224 then
-            i = i + 2
+            step = 2
         elseif b < 240 then
-            i = i + 3
+            step = 3
         else
-            i = i + 4
+            step = 4
         end
+        if i + step - 1 > len then
+            return str:sub(1, i - 1)
+        end
+        i = i + step
         chars = chars + 1
     end
     return str
@@ -175,6 +214,7 @@ end
 function ns.SanitizeText(str, maxChars)
     if type(str) ~= "string" then return "" end
     local s = str:gsub("[\r\n\t]+", " ")
+    s = s:gsub("[%z\1-\31\127]", "")
     -- Neutralize WoW escape sequences (|T textures, |H links, |c colors...) coming from
     -- peers. EditBoxes return a typed pipe as "||", so collapse any run of pipes first.
     s = s:gsub("|+", "/")
@@ -371,6 +411,23 @@ local function SplitInstanceList(ids)
     return "", {}
 end
 
+-- Generic "any raid" / "any dungeon" events carry no instance and a canonical English title, so
+-- v0.4-v0.6 peers see a plain custom event while v0.7+ shows it in each player's language.
+ns.GENERIC_EVENT_TITLES = { raid = "Raid", dungeon = "Dungeon" }
+local GENERIC_KIND_BY_TITLE = { raid = "raid", dungeon = "dungeon", donjon = "dungeon" }
+
+function ns.GetGenericEventKind(ev)
+    if not ev or (ev.instanceId and ev.instanceId ~= "") then return nil end
+    local t = type(ev.title) == "string" and ev.title:lower() or ""
+    return GENERIC_KIND_BY_TITLE[t]
+end
+
+local function GenericEventLabel(kind)
+    if kind == "raid" then return L.EVENT_TYPE_RAID end
+    if kind == "dungeon" then return L.EVENT_TYPE_DUNGEON end
+    return nil
+end
+
 function ns.GetEventTitle(ev)
     if not ev then return "" end
     if ev.instanceId and ev.instanceId ~= "" then
@@ -380,7 +437,143 @@ function ns.GetEventTitle(ev)
         end
         return table.concat(names, " / ")
     end
-    return ev.title or ""
+    return GenericEventLabel(ns.GetGenericEventKind(ev)) or ev.title or ""
+end
+
+function ns.GetEventShortTitle(ev)
+    if not ev then return "" end
+    if ev.instanceId and ev.instanceId ~= "" then
+        local names = {}
+        for i, id in ipairs(ns.GetEventInstances(ev)) do
+            names[i] = ns.Instances:GetShortName(id)
+        end
+        return table.concat(names, "/")
+    end
+    return GenericEventLabel(ns.GetGenericEventKind(ev)) or ev.title or ""
+end
+
+-- Largest target group size among the event's instances, or nil for custom events.
+function ns.GetEventMaxSize(ev)
+    if not ev then return nil end
+    local size
+    for _, id in ipairs(ns.GetEventInstances(ev)) do
+        local inst = ns.Instances:Get(id)
+        if inst and (not size or inst.size > size) then size = inst.size end
+    end
+    if not size and ns.GetGenericEventKind(ev) == "dungeon" then size = 5 end
+    return size
+end
+
+-- Chat messages are capped in BYTES (255), not characters: cut on a UTF-8 boundary.
+local ANNOUNCE_MAX_BYTES = 245
+local function TruncateBytesUTF8(str, maxBytes)
+    if #str <= maxBytes then return str end
+    local cut = maxBytes
+    while cut > 0 do
+        local b = str:byte(cut + 1)
+        if not b or b < 128 or b >= 192 then break end -- next byte starts a codepoint
+        cut = cut - 1
+    end
+    return str:sub(1, cut)
+end
+ns.TruncateBytesUTF8 = TruncateBytesUTF8
+
+-- Plain-text 1-line announcement for guild chat (/g).
+function ns.FormatGuildAnnouncement(ev, roster)
+    if not ev then return "" end
+    roster = roster or ns:GetEventRoster(ev.id)
+    local title = ns.GetEventTitle(ev)
+    local when
+    if ns.Theme and ns.Theme.LongDate and ns.Theme.HM then
+        when = ns.Theme.LongDate(ev.startTs) .. " " .. ns.Theme.HM(ev.startTs) .. "-" .. ns.Theme.HM(ev.endTs)
+    else
+        when = date("%Y-%m-%d %H:%M", ev.startTs)
+    end
+    local size = ns.GetEventMaxSize(ev)
+    local countPart = size and string.format("%d/%d", #roster.yes, size) or tostring(#roster.yes)
+    local rolesPart = string.format("%d%s %d%s %d%s",
+        roster.roleCounts[ns.ROLE_TANK] or 0, L.ROLE_TANK_SHORT,
+        roster.roleCounts[ns.ROLE_HEAL] or 0, L.ROLE_HEAL_SHORT,
+        roster.roleCounts[ns.ROLE_DPS] or 0, L.ROLE_DPS_SHORT)
+    local line = string.format("[ScheduleWoW] %s - %s (%s: %s) - %s", title, when, countPart, rolesPart, L.ANNOUNCE_HINT)
+    if ev.note and ev.note ~= "" then
+        local extra = " | " .. ev.note
+        if #line + #extra <= ANNOUNCE_MAX_BYTES then line = line .. extra end
+    end
+    return TruncateBytesUTF8(line, ANNOUNCE_MAX_BYTES)
+end
+
+-- Peer-provided text pasted into Discord must never ping (@everyone, @here, <@&role>):
+-- a zero-width space after "@" keeps it readable but inert.
+local function NoDiscordMentions(str)
+    return (str:gsub("@", "@\226\128\139"))
+end
+
+-- Markdown block for Discord using native Discord Unix timestamps (<t:ts:F> / <t:ts:R>).
+function ns.FormatDiscordExport(ev, roster)
+    if not ev then return "" end
+    roster = roster or ns:GetEventRoster(ev.id)
+    local title = NoDiscordMentions(ns.GetEventTitle(ev))
+    local size = ns.GetEventMaxSize(ev)
+    local head = size and string.format("**%s** (%d/%d)", title, #roster.yes, size) or string.format("**%s** (%d)", title, #roster.yes)
+    local lines = {
+        head,
+        string.format("<t:%d:F> - <t:%d:t> (<t:%d:R>)", ev.startTs, ev.endTs, ev.startTs),
+    }
+    if ev.note and ev.note ~= "" then
+        lines[#lines + 1] = "> " .. NoDiscordMentions(ev.note)
+    end
+    local function JoinPlayers(list)
+        local names = {}
+        for _, rv in ipairs(list) do
+            local tag = ns.CountBits(rv.roles) > 1 and " [Flex]" or ""
+            names[#names + 1] = rv.player .. tag
+        end
+        return table.concat(names, ", ")
+    end
+    for _, roleInfo in ipairs(ns.ROLES) do
+        local list = roster.byRole[roleInfo.bit]
+        if #list > 0 then
+            lines[#lines + 1] = string.format("- **%s (%d):** %s", L[roleInfo.label], #list, JoinPlayers(list))
+        end
+    end
+    if #roster.maybe > 0 then
+        lines[#lines + 1] = string.format("- **%s (%d):** %s", L.STATUS_MAYBE, #roster.maybe, JoinPlayers(roster.maybe))
+    end
+    lines[#lines + 1] = "_ScheduleWoW (/sw)_"
+    return table.concat(lines, "\n")
+end
+
+-- Anti double-click / anti-spam: at most one guild announcement every few seconds.
+local ANNOUNCE_COOLDOWN = 10
+local lastAnnounceAt
+
+function ns.AnnounceEventInGuild(eventId)
+    if ns.demoStore then
+        ns.Feedback(L.DEMO_BLOCKED, "error")
+        return false
+    end
+    if not (IsInGuild and IsInGuild()) then
+        ns.Feedback(L.NOT_IN_GUILD, "error")
+        return false
+    end
+    local events = ns:Events()
+    local ev = events and events[eventId]
+    if not ev or ev.deleted then return false end
+    local now = GetTime and GetTime() or 0
+    if lastAnnounceAt and now - lastAnnounceAt < ANNOUNCE_COOLDOWN then
+        ns.Feedback(L.ANNOUNCE_COOLDOWN, "error")
+        return false
+    end
+    local msg = ns.FormatGuildAnnouncement(ev)
+    if msg == "" then return false end
+    if SendChatMessage then
+        lastAnnounceAt = now
+        SendChatMessage(msg, "GUILD")
+        ns.Feedback(L.ANNOUNCE_SENT, "success")
+        return true
+    end
+    return false
 end
 
 ---------------------------------------------------------------------------
@@ -405,7 +598,7 @@ local function MigrateSlotV1(key, r)
     local migrated = {
         id = id,
         author = author,
-        class = type(r.class) == "string" and r.class:upper() or "",
+        class = ns.NormalizeClassToken(r.class),
         level = tonumber(r.level) or 0,
         startTs = startTs,
         endTs = endTs,
@@ -470,8 +663,7 @@ function ns:InitDB()
     self.db = db
 end
 
-function ns:GuildKey()
-    -- /sw demo works without a guild: the sample store stands in for one.
+function ns:LegacyGuildKey()
     local fallback = self.demoStore and ns.DEMO_GUILD_KEY or nil
     if not IsInGuild or not IsInGuild() then return fallback end
     local guildName = GetGuildInfo and GetGuildInfo("player")
@@ -480,11 +672,46 @@ function ns:GuildKey()
     return guildName .. "|" .. faction
 end
 
+function ns:GuildKey()
+    -- /sw demo works without a guild: the sample store stands in for one.
+    local base = self:LegacyGuildKey()
+    if not base or base == ns.DEMO_GUILD_KEY then return base end
+    -- Guild home realm (4th return, nil when it is the player's own realm): alts from connected
+    -- realms in the same guild share one store. Normalized like GetNormalizedRealmName.
+    local guildRealm = GetGuildInfo and select(4, GetGuildInfo("player"))
+    local realm
+    if type(guildRealm) == "string" and guildRealm ~= "" then
+        realm = guildRealm:gsub("[%s%-]", "")
+    else
+        realm = GetNormalizedRealmName and GetNormalizedRealmName()
+    end
+    if realm and realm ~= "" then
+        return base .. "|" .. realm
+    end
+    return base
+end
+
+-- Seamlessly migrates v0.6 "Guild|Faction" store & relayTrust keys to "Guild|Faction|Realm".
+local function MigrateGuildKey(self, key)
+    if not self.db or not key or key == ns.DEMO_GUILD_KEY then return end
+    local legacy = self:LegacyGuildKey()
+    if not legacy or legacy == key then return end
+    if not self.db.guilds[key] and type(self.db.guilds[legacy]) == "table" then
+        self.db.guilds[key] = self.db.guilds[legacy]
+        self.db.guilds[legacy] = nil
+    end
+    if self.db.relayTrust and not self.db.relayTrust[key] and self.db.relayTrust[legacy] then
+        self.db.relayTrust[key] = self.db.relayTrust[legacy]
+        self.db.relayTrust[legacy] = nil
+    end
+end
+
 function ns:GuildStore()
     if self.demoStore then return self.demoStore end -- /sw demo: in-memory sample guild (Demo.lua)
     if not self.db then return nil end
     local key = self:GuildKey()
     if not key then return nil end
+    MigrateGuildKey(self, key)
     local g = self.db.guilds[key]
     if not g then
         g = { slots = {}, events = {}, rsvps = {} }
@@ -513,8 +740,15 @@ function ns:RSVPs()
 end
 
 -- Monotonically increasing revision based on server time (survives reinstalls).
+-- Demo mode uses an isolated counter so /reload during demo never mutates SavedVariables.
 function ns:NextRev()
     local r = GetServerTime()
+    if self.demoStore then
+        local last = self.demoStore._lastRev or 0
+        if r <= last then r = last + 1 end
+        self.demoStore._lastRev = r
+        return r
+    end
     if r <= self.db.lastRev then r = self.db.lastRev + 1 end
     self.db.lastRev = r
     return r
@@ -534,24 +768,71 @@ local function CountOwned(list, field, owner, limit)
     return n
 end
 
+local function CountRelayedTombstones(list, field, owner)
+    local n = 0
+    for _, rec in pairs(list) do
+        if rec[field] == owner and rec.deleted and rec._fromRelay then
+            n = n + 1
+        end
+    end
+    return n
+end
+
+-- Evicts the oldest tombstone for `owner` (preferring relayed tombstones first) so a malicious
+-- relay cannot exhaust a peer's quota with invisible tombstones and silence their authentic records.
+local function EvictOldestTombstone(list, field, owner)
+    local bestKey, bestRec
+    for k, rec in pairs(list) do
+        if rec[field] == owner and rec.deleted then
+            if not bestRec
+                or (rec._fromRelay and not bestRec._fromRelay)
+                or ((rec._fromRelay == bestRec._fromRelay) and (rec.rev or 0) < (bestRec.rev or 0))
+            then
+                bestKey, bestRec = k, rec
+            end
+        end
+    end
+    if bestKey then
+        list[bestKey] = nil
+        return true
+    end
+    return false
+end
+
+local function CanAddOwner(list, field, owner)
+    local authors, n = {}, 0
+    for _, rec in pairs(list) do
+        local a = rec[field]
+        if a == owner then return true end
+        if a and not authors[a] then
+            authors[a] = true
+            n = n + 1
+            if n >= ns.MAX_GUILD_AUTHORS then return false end
+        end
+    end
+    return true
+end
+
 -- New key from `owner` would exceed its quota (updates of existing keys are always allowed).
 local function OverQuota(list, field, owner, limit)
     return CountOwned(list, field, owner, limit) >= limit
 end
+
 function ns:ValidSlot(r)
     if type(r) ~= "table" then return false end
     local idAuthor, cid = ns.ParseOwnedId(r.id)
     if not idAuthor or not cid or r.author ~= idAuthor then return false end
-    if idAuthor:find("|", 1, true) then return false end -- relayed forged names with escape codes
-    if type(r.rev) ~= "number" or r.rev <= 0 then return false end
-    if type(r.startTs) ~= "number" or type(r.endTs) ~= "number" then return false end
+    if not ns.ValidOwnerName(idAuthor) then return false end
+    if not ns.IsFiniteInt(r.rev) or r.rev <= 0 then return false end
+    if not ns.IsFiniteInt(r.startTs) or not ns.IsFiniteInt(r.endTs) then return false end
     if r.endTs <= r.startTs or (r.endTs - r.startTs) > ns.MAX_LEN then return false end
-    if type(r.roles) ~= "number" or r.roles < 0 or r.roles > ns.ALL_ROLES then return false end
-    if type(r.cats) ~= "number" or r.cats < 0 or r.cats > ns.ALL_CATS then return false end
+    if not ns.IsFiniteInt(r.roles) or r.roles < 0 or r.roles > ns.ALL_ROLES then return false end
+    if not ns.IsFiniteInt(r.cats) or r.cats < 0 or r.cats > ns.ALL_CATS then return false end
     if not r.deleted and r.cats == 0 then return false end
-    local level = tonumber(r.level) or 0
-    if level < 0 or level > 100 then return false end
+    local level = r.level == nil and 0 or r.level
+    if not ns.IsFiniteInt(level) or level < 0 or level > 100 then return false end
     if r.class ~= nil and type(r.class) ~= "string" then return false end
+    if r.updatedAt ~= nil and (not ns.IsFiniteInt(r.updatedAt) or r.updatedAt < 0) then return false end
     local now = GetServerTime()
     if r.startTs > now + ns.MAX_AHEAD + 86400 then return false end
     if r.endTs < now - ns.KEEP_AFTER_END then return false end
@@ -562,16 +843,18 @@ function ns:ValidEvent(ev)
     if type(ev) ~= "table" then return false end
     local idAuthor, eid = ns.ParseOwnedId(ev.id)
     if not idAuthor or not eid or ev.author ~= idAuthor then return false end
-    if idAuthor:find("|", 1, true) then return false end -- relayed forged names with escape codes
-    if type(ev.rev) ~= "number" or ev.rev <= 0 then return false end
-    if type(ev.startTs) ~= "number" or type(ev.endTs) ~= "number" then return false end
+    if not ns.ValidOwnerName(idAuthor) then return false end
+    if not ns.IsFiniteInt(ev.rev) or ev.rev <= 0 then return false end
+    if not ns.IsFiniteInt(ev.startTs) or not ns.IsFiniteInt(ev.endTs) then return false end
     if ev.endTs <= ev.startTs or (ev.endTs - ev.startTs) > ns.MAX_EVENT_LEN then return false end
     local hasInst = type(ev.instanceId) == "string" and ev.instanceId ~= ""
     if hasInst and not ns.Instances:IsValidId(ev.instanceId) then return false end
-    local hasTitle = type(ev.title) == "string" and ev.title ~= ""
+    local hasTitle = type(ev.title) == "string" and ns.SanitizeText(ev.title, ns.MAX_TITLE_LEN) ~= ""
     if not ev.deleted and not hasInst and not hasTitle then return false end
-    local level = tonumber(ev.level) or 0
-    if level < 0 or level > 100 then return false end
+    local level = ev.level == nil and 0 or ev.level
+    if not ns.IsFiniteInt(level) or level < 0 or level > 100 then return false end
+    if ev.class ~= nil and type(ev.class) ~= "string" then return false end
+    if ev.updatedAt ~= nil and (not ns.IsFiniteInt(ev.updatedAt) or ev.updatedAt < 0) then return false end
     local now = GetServerTime()
     if ev.startTs > now + ns.MAX_AHEAD + 86400 then return false end
     if ev.endTs < now - ns.KEEP_AFTER_END then return false end
@@ -585,17 +868,24 @@ function ns:ValidRSVP(rv)
     if rv.eventId ~= idEventId or rv.player ~= idPlayer then return false end
     local evAuthor, eid = ns.ParseOwnedId(rv.eventId)
     if not evAuthor or not eid then return false end
+    if not ns.ValidOwnerName(idPlayer) or not ns.ValidOwnerName(evAuthor) then return false end
     if not VALID_RSVP_STATUS[rv.status] then return false end
-    if type(rv.roles) ~= "number" or rv.roles < 0 or rv.roles > ns.ALL_ROLES then return false end
+    if not ns.IsFiniteInt(rv.roles) or rv.roles < 0 or rv.roles > ns.ALL_ROLES then return false end
     if not rv.deleted and (rv.status == "yes" or rv.status == "maybe") and rv.roles == 0 then
         return false
     end
-    if type(rv.rev) ~= "number" or rv.rev <= 0 then return false end
-    local level = tonumber(rv.level) or 0
-    if level < 0 or level > 100 then return false end
+    if not ns.IsFiniteInt(rv.rev) or rv.rev <= 0 then return false end
+    local level = rv.level == nil and 0 or rv.level
+    if not ns.IsFiniteInt(level) or level < 0 or level > 100 then return false end
+    if rv.class ~= nil and type(rv.class) ~= "string" then return false end
+    if rv.updatedAt ~= nil and (not ns.IsFiniteInt(rv.updatedAt) or rv.updatedAt < 0) then return false end
     local now = GetServerTime()
-    local updatedAt = tonumber(rv.updatedAt) or rv.rev
+    local updatedAt = rv.updatedAt or rv.rev
     if updatedAt < now - ns.MAX_AHEAD - 86400 then return false end
+    -- Prevent prune/resurrection loops for RSVPs of already-deleted events.
+    local events = self:Events()
+    local ev = events and events[rv.eventId]
+    if ev and ev.deleted and updatedAt < now - ns.KEEP_AFTER_END then return false end
     return true
 end
 
@@ -606,28 +896,38 @@ function ns:ApplySlot(r, sender, isRelay)
         return false, string.format("sender %q ~= author %q", sender, tostring(r.author))
     end
     if not self:ValidSlot(r) then return false, "invalid or expired slot" end
+    if isRelay and not self:IsGuildMember(r.author) then return false, "relayed author not in guild" end
     if isRelay and r.rev > GetServerTime() + ns.MAX_RELAY_REV_SKEW then return false, "relayed rev too far ahead" end
 
     local cur = slots[r.id]
     if cur then
         if cur.author ~= r.author then return false, "author mismatch" end
         if cur.rev >= r.rev then return false, "already up to date" end
-    elseif OverQuota(slots, "author", r.author, ns.MAX_SLOTS_PER_AUTHOR) then
-        return false, "author quota reached"
+    else
+        if isRelay and not CanAddOwner(slots, "author", r.author) then return false, "guild author limit reached" end
+        if isRelay and r.deleted and CountRelayedTombstones(slots, "author", r.author) >= math.floor(ns.MAX_SLOTS_PER_AUTHOR / 4) then
+            return false, "relayed tombstone quota reached"
+        end
+        if OverQuota(slots, "author", r.author, ns.MAX_SLOTS_PER_AUTHOR) then
+            if isRelay or not EvictOldestTombstone(slots, "author", r.author) then
+                return false, "author quota reached"
+            end
+        end
     end
 
-    r.class = type(r.class) == "string" and r.class:upper() or ""
-    r.level = tonumber(r.level) or 0
+    r.class = ns.NormalizeClassToken(r.class)
+    r.level = r.level or 0
     r.instances = ns.Instances:FilterByCats(r.instances, r.cats)
     r.customText = ns.SanitizeText(r.customText, ns.MAX_CUSTOM_TEXT)
     r.deleted = r.deleted and true or false
-    r.updatedAt = tonumber(r.updatedAt) or r.rev
+    r.updatedAt = r.updatedAt or r.rev
     -- A record in my own name that came through a third party is kept (reinstall recovery,
     -- edits from another PC) but never re-sent by me: peers would take it as authentic.
     r.viaRelay = (isRelay and r.author == self.me) or nil
+    r._fromRelay = isRelay and true or nil
 
     slots[r.id] = r
-    if r.author == self.me and r.rev > self.db.lastRev then
+    if not self.demoStore and r.author == self.me and r.rev > self.db.lastRev then
         self.db.lastRev = r.rev
     end
     return true
@@ -640,39 +940,52 @@ function ns:ApplyEvent(ev, sender, isRelay)
         return false, string.format("sender %q ~= author %q", sender, tostring(ev.author))
     end
     if not self:ValidEvent(ev) then return false, "invalid or expired event" end
+    if isRelay and not self:IsGuildMember(ev.author) then return false, "relayed author not in guild" end
     if isRelay and ev.rev > GetServerTime() + ns.MAX_RELAY_REV_SKEW then return false, "relayed rev too far ahead" end
 
     local cur = events[ev.id]
     if cur then
         if cur.author ~= ev.author then return false, "author mismatch" end
         -- Same revision relayed by a v0.4 client loses the extra instances (it only knows
-        -- 12 fields): a complete copy of that exact revision may fill them back in.
+        -- 12 fields): a complete copy of that exact revision may fill them back in, provided
+        -- the update is direct from the author or the stored copy itself came via relay.
         if cur.rev == ev.rev and not cur.deleted and not ev.deleted
+            and (not isRelay or cur._fromRelay)
             and #(cur.extraInstances or {}) == 0 and cur.instanceId == ev.instanceId
             and cur.startTs == ev.startTs and cur.endTs == ev.endTs then
             local extras = ns.NormalizeExtraInstances(cur.instanceId, ev.extraInstances)
             if #extras > 0 then
                 cur.extraInstances = extras
+                if isRelay and cur.author == self.me then cur.viaRelay = true end
                 return true
             end
         end
         if cur.rev >= ev.rev then return false, "already up to date" end
-    elseif OverQuota(events, "author", ev.author, ns.MAX_EVENTS_PER_AUTHOR) then
-        return false, "author quota reached"
+    else
+        if isRelay and not CanAddOwner(events, "author", ev.author) then return false, "guild author limit reached" end
+        if isRelay and ev.deleted and CountRelayedTombstones(events, "author", ev.author) >= math.floor(ns.MAX_EVENTS_PER_AUTHOR / 4) then
+            return false, "relayed tombstone quota reached"
+        end
+        if OverQuota(events, "author", ev.author, ns.MAX_EVENTS_PER_AUTHOR) then
+            if isRelay or not EvictOldestTombstone(events, "author", ev.author) then
+                return false, "author quota reached"
+            end
+        end
     end
 
-    ev.class = type(ev.class) == "string" and ev.class:upper() or ""
-    ev.level = tonumber(ev.level) or 0
+    ev.class = ns.NormalizeClassToken(ev.class)
+    ev.level = ev.level or 0
     ev.instanceId = type(ev.instanceId) == "string" and ev.instanceId or ""
     ev.extraInstances = ns.NormalizeExtraInstances(ev.instanceId, ev.extraInstances)
     ev.title = ns.SanitizeText(ev.title, ns.MAX_TITLE_LEN)
     ev.note = ns.SanitizeText(ev.note, ns.MAX_NOTE_LEN)
     ev.deleted = ev.deleted and true or false
-    ev.updatedAt = tonumber(ev.updatedAt) or ev.rev
+    ev.updatedAt = ev.updatedAt or ev.rev
     ev.viaRelay = (isRelay and ev.author == self.me) or nil
+    ev._fromRelay = isRelay and true or nil
 
     events[ev.id] = ev
-    if ev.author == self.me and ev.rev > self.db.lastRev then
+    if not self.demoStore and ev.author == self.me and ev.rev > self.db.lastRev then
         self.db.lastRev = ev.rev
     end
     return true
@@ -685,24 +998,44 @@ function ns:ApplyRSVP(rv, sender, isRelay)
         return false, string.format("sender %q ~= player %q", sender, tostring(rv.player))
     end
     if not self:ValidRSVP(rv) then return false, "invalid or expired check-in" end
+    if isRelay then
+        if not self:IsGuildMember(rv.player) then return false, "relayed player not in guild" end
+        local evAuthor = ns.ParseOwnedId(rv.eventId)
+        local events = self:Events()
+        if not self:IsGuildMember(evAuthor) and not (events and events[rv.eventId]) then
+            return false, "relayed event author not in guild"
+        end
+    end
     if isRelay and rv.rev > GetServerTime() + ns.MAX_RELAY_REV_SKEW then return false, "relayed rev too far ahead" end
 
     local cur = rsvps[rv.id]
     if cur then
         if cur.player ~= rv.player then return false, "player mismatch" end
         if cur.rev >= rv.rev then return false, "already up to date" end
-    elseif OverQuota(rsvps, "player", rv.player, ns.MAX_RSVPS_PER_PLAYER) then
-        return false, "player quota reached"
+    else
+        if isRelay and not CanAddOwner(rsvps, "player", rv.player) then return false, "guild author limit reached" end
+        if isRelay and rv.deleted and CountRelayedTombstones(rsvps, "player", rv.player) >= math.floor(ns.MAX_RSVPS_PER_PLAYER / 4) then
+            return false, "relayed tombstone quota reached"
+        end
+        if OverQuota(rsvps, "player", rv.player, ns.MAX_RSVPS_PER_PLAYER) then
+            if isRelay or not EvictOldestTombstone(rsvps, "player", rv.player) then
+                return false, "player quota reached"
+            end
+        end
     end
 
-    rv.class = type(rv.class) == "string" and rv.class:upper() or ""
-    rv.level = tonumber(rv.level) or 0
+    rv.class = ns.NormalizeClassToken(rv.class)
+    rv.level = rv.level or 0
     rv.deleted = rv.deleted and true or false
-    rv.updatedAt = tonumber(rv.updatedAt) or rv.rev
+    rv.updatedAt = rv.updatedAt or rv.rev
     rv.viaRelay = (isRelay and rv.player == self.me) or nil
+    rv._fromRelay = isRelay and true or nil
+    -- Local receipt time: the orphan grace in Prune counts from arrival, so an old check-in that
+    -- arrives before its event (another peer's dump) is not purged before the event lands.
+    rv._recvAt = GetServerTime()
 
     rsvps[rv.id] = rv
-    if rv.player == self.me and rv.rev > self.db.lastRev then
+    if not self.demoStore and rv.player == self.me and rv.rev > self.db.lastRev then
         self.db.lastRev = rv.rev
     end
     return true
@@ -714,7 +1047,9 @@ end
 function ns:Prune()
     local counts = { slots = 0, events = 0, rsvps = 0 }
     if not self.db then return counts end
-    local limit = GetServerTime() - ns.KEEP_AFTER_END
+    local now = GetServerTime()
+    local limit = now - ns.KEEP_AFTER_END
+    local orphanGrace = now - 120
 
     for _, g in pairs(self.db.guilds) do
         if type(g) == "table" then
@@ -737,7 +1072,9 @@ function ns:Prune()
             if g.rsvps then
                 for k, rv in pairs(g.rsvps) do
                     local ev = g.events and g.events[rv.eventId]
-                    if not ev or (ev.deleted and (rv.updatedAt or rv.rev or 0) < limit) then
+                    local ts = rv.updatedAt or rv.rev or 0
+                    local seen = math.max(ts, tonumber(rv._recvAt) or 0)
+                    if (not ev and seen < orphanGrace) or (ev and ev.deleted and ts < limit) then
                         g.rsvps[k] = nil
                         counts.rsvps = counts.rsvps + 1
                     end
@@ -780,12 +1117,27 @@ function ns:CollectMergeable(slots, skip, criteria, startTs, endTs)
     return list, startTs, endTs
 end
 
+local function EnsureAuthorReady(self)
+    if not self.me then return false end
+    if ns.IS_FOREVER and not self.meResolved and not self.demoStore then
+        if C_GuildInfo and C_GuildInfo.GuildRoster then
+            C_GuildInfo.GuildRoster()
+        elseif GuildRoster then
+            GuildRoster()
+        end
+        ns.Feedback(L.ROSTER_LOADING, "error")
+        return false
+    end
+    return true
+end
+
 function ns:AddMySlot(startTs, endTs, opts)
     local slots = self:Slots()
     if not slots then
-        ns.Print(L.NOT_IN_GUILD)
+        ns.Feedback(L.NOT_IN_GUILD, "error")
         return nil
     end
+    if not EnsureAuthorReady(self) then return nil end
     opts = opts or {}
     local roles = tonumber(opts.roles) or 0
     local cats = tonumber(opts.cats) or 0
@@ -797,16 +1149,29 @@ function ns:AddMySlot(startTs, endTs, opts)
         ns.Print(L.NO_CATEGORY)
         return nil
     end
+    local now = GetServerTime()
     if not startTs or not endTs or endTs <= startTs then return nil end
+    if endTs <= now then
+        ns.Print(L.PAST)
+        return nil
+    end
+    if startTs > now + ns.MAX_AHEAD then
+        ns.Print(L.TOO_FAR)
+        return nil
+    end
     if endTs - startTs > ns.MAX_LEN then
         ns.Print(L.SLOT_TOO_LONG)
+        return nil
+    end
+    if OverQuota(slots, "author", self.me, ns.MAX_SLOTS_PER_AUTHOR)
+        and not EvictOldestTombstone(slots, "author", self.me) then
+        ns.Feedback(L.QUOTA_REACHED, "error")
         return nil
     end
 
     local instances = ns.Instances:FilterByCats(opts.instances, cats)
     local customText = ns.SanitizeText(opts.customText, ns.MAX_CUSTOM_TEXT)
     local criteria = { roles = roles, cats = cats, instances = instances, customText = customText }
-    local now = GetServerTime()
     local changed = {}
 
     -- Conditional merge: only merge overlapping/touching personal slots whose roles, categories,
@@ -820,6 +1185,7 @@ function ns:AddMySlot(startTs, endTs, opts)
     for _, r in ipairs(toMerge) do
         r.deleted = true
         r.viaRelay = nil
+        r._fromRelay = nil
         r.rev = self:NextRev()
         r.updatedAt = now
         changed[#changed + 1] = r
@@ -846,8 +1212,10 @@ function ns:AddMySlot(startTs, endTs, opts)
     slots[id] = rec
     changed[#changed + 1] = rec
 
-    self.db.lastRoles = roles
-    self.db.lastCats = cats
+    if not self.demoStore and self.db then
+        self.db.lastRoles = roles
+        self.db.lastCats = cats
+    end
     if self.Comm then self.Comm:BroadcastSlots(changed) end
     self:Refresh()
     return rec
@@ -926,10 +1294,13 @@ function ns:UpdateMySlot(recOrId, opts)
     rec.rev = self:NextRev()
     rec.updatedAt = now
     rec.viaRelay = nil
+    rec._fromRelay = nil
     changed[#changed + 1] = rec
 
-    self.db.lastRoles = roles
-    self.db.lastCats = cats
+    if not self.demoStore and self.db then
+        self.db.lastRoles = roles
+        self.db.lastCats = cats
+    end
     if self.Comm then self.Comm:BroadcastSlots(changed) end
     self:Refresh()
     return rec
@@ -943,6 +1314,7 @@ function ns:DeleteMySlot(recOrId)
 
     rec.deleted = true
     rec.viaRelay = nil
+    rec._fromRelay = nil
     rec.rev = self:NextRev()
     rec.updatedAt = GetServerTime()
     if self.Comm then self.Comm:BroadcastSlots({ rec }) end
@@ -956,9 +1328,10 @@ end
 function ns:AddEvent(opts)
     local events = self:Events()
     if not events then
-        ns.Print(L.NOT_IN_GUILD)
+        ns.Feedback(L.NOT_IN_GUILD, "error")
         return nil
     end
+    if not EnsureAuthorReady(self) then return nil end
     opts = opts or {}
     -- opts.instances = ordered list of instance ids, or opts.instanceId for a single one.
     local instanceId, extraInstances
@@ -994,6 +1367,11 @@ function ns:AddEvent(opts)
     if endTs - startTs > ns.MAX_EVENT_LEN then
         endTs = startTs + ns.MAX_EVENT_LEN
     end
+    if OverQuota(events, "author", self.me, ns.MAX_EVENTS_PER_AUTHOR)
+        and not EvictOldestTombstone(events, "author", self.me) then
+        ns.Feedback(L.QUOTA_REACHED, "error")
+        return nil
+    end
 
     local classToken, level = ns.GetPlayerMeta()
     local rev = self:NextRev()
@@ -1022,7 +1400,8 @@ end
 function ns:UpdateEvent(evOrId, opts)
     local events = self:Events()
     if not events then return nil, "no_guild" end
-    local ev = type(evOrId) == "table" and evOrId or events[evOrId]
+    -- Always operate on the CURRENT record (sync may have replaced the table a caller still holds).
+    local ev = events[type(evOrId) == "table" and evOrId.id or evOrId]
     if not ev or ev.deleted then return nil, "not_found" end
     if ev.author ~= self.me then
         ns.Print(L.EVENT_NOT_AUTHOR)
@@ -1083,6 +1462,7 @@ function ns:UpdateEvent(evOrId, opts)
     ev.rev = self:NextRev()
     ev.updatedAt = now
     ev.viaRelay = nil
+    ev._fromRelay = nil
 
     if self.Comm then self.Comm:BroadcastEvents({ ev }) end
     self:Refresh()
@@ -1092,7 +1472,7 @@ end
 function ns:DeleteEvent(evOrId)
     local events = self:Events()
     if not events then return false, "no_guild" end
-    local ev = type(evOrId) == "table" and evOrId or events[evOrId]
+    local ev = events[type(evOrId) == "table" and evOrId.id or evOrId]
     if not ev or ev.deleted then return false, "not_found" end
     if ev.author ~= self.me then
         ns.Print(L.EVENT_NOT_AUTHOR)
@@ -1101,6 +1481,7 @@ function ns:DeleteEvent(evOrId)
 
     ev.deleted = true
     ev.viaRelay = nil
+    ev._fromRelay = nil
     ev.rev = self:NextRev()
     ev.updatedAt = GetServerTime()
     if self.Comm then self.Comm:BroadcastEvents({ ev }) end
@@ -1115,9 +1496,10 @@ function ns:SetMyRSVP(eventId, status, roles)
     local events = self:Events()
     local rsvps = self:RSVPs()
     if not events or not rsvps then
-        ns.Print(L.NOT_IN_GUILD)
+        ns.Feedback(L.NOT_IN_GUILD, "error")
         return nil
     end
+    if not EnsureAuthorReady(self) then return nil end
     local ev = events[eventId]
     if not ev or ev.deleted then return nil end
     if not VALID_RSVP_STATUS[status] then return nil end
@@ -1129,10 +1511,16 @@ function ns:SetMyRSVP(eventId, status, roles)
     end
     if roles < 0 or roles > ns.ALL_ROLES then roles = 0 end
 
+    local id = eventId .. "|" .. self.me
+    if not rsvps[id] and OverQuota(rsvps, "player", self.me, ns.MAX_RSVPS_PER_PLAYER)
+        and not EvictOldestTombstone(rsvps, "player", self.me) then
+        ns.Feedback(L.QUOTA_REACHED, "error")
+        return nil
+    end
+
     local classToken, level = ns.GetPlayerMeta()
     local now = GetServerTime()
     local rev = self:NextRev()
-    local id = eventId .. "|" .. self.me
     local rv = {
         id = id,
         eventId = eventId,
@@ -1146,7 +1534,7 @@ function ns:SetMyRSVP(eventId, status, roles)
         updatedAt = now,
     }
     rsvps[id] = rv
-    if roles > 0 then
+    if not self.demoStore and self.db and roles > 0 then
         self.db.lastRoles = roles
     end
     if self.Comm then self.Comm:BroadcastRSVPs({ rv }) end
@@ -1243,13 +1631,13 @@ end
 
 function ns.InvitePlayer(name)
     if not name or name == "" or name == ns.me then return end
-    if ns.demoStore then ns.Print(L.DEMO_BLOCKED) return end
+    if ns.demoStore then ns.Feedback(L.DEMO_BLOCKED, "error") return end
     DoInviteUnit(name)
 end
 
 function ns.WhisperPlayer(name)
     if not name or name == "" then return end
-    if ns.demoStore then ns.Print(L.DEMO_BLOCKED) return end
+    if ns.demoStore then ns.Feedback(L.DEMO_BLOCKED, "error") return end
     -- SendTell avoids breaking on WoW Forever character names containing spaces.
     if ChatFrameUtil and ChatFrameUtil.SendTell then
         ChatFrameUtil.SendTell(name)
@@ -1260,24 +1648,37 @@ function ns.WhisperPlayer(name)
     end
 end
 
-local function GetCurrentGroupMembersSet()
+local function UnitFullName(unit)
+    local name
+    if GetUnitName then
+        name = GetUnitName(unit, true)
+    elseif UnitName then
+        local n, r = UnitName(unit)
+        if n and r and r ~= "" then name = n .. "-" .. r else name = n end
+    end
+    return ns.Normalize(name)
+end
+
+function ns.GetCurrentGroupMembersSet()
     local set = {}
     if ns.me then set[ns.me] = true end
     local num = GetNumGroupMembers and GetNumGroupMembers() or 0
     if num <= 0 then return set, 1 end
+    local firstNames = ns.rosterFirstNames
+    local function Mark(unit)
+        local norm = UnitFullName(unit)
+        if not norm then return end
+        set[norm] = true
+        -- Forever: UnitName("party1"/"raid1") may return first-name-only; map to full roster name when unique.
+        if ns.IS_FOREVER and firstNames and firstNames[norm] then
+            set[firstNames[norm]] = true
+        end
+    end
     local inRaid = IsInRaid and IsInRaid()
     if inRaid then
-        for i = 1, num do
-            local name = UnitName and UnitName("raid" .. i)
-            local norm = ns.Normalize(name)
-            if norm then set[norm] = true end
-        end
+        for i = 1, num do Mark("raid" .. i) end
     else
-        for i = 1, 4 do
-            local name = UnitName and UnitName("party" .. i)
-            local norm = ns.Normalize(name)
-            if norm then set[norm] = true end
-        end
+        for i = 1, 4 do Mark("party" .. i) end
     end
     return set, num
 end
@@ -1298,6 +1699,7 @@ end
 
 function GroupInvite:TryConvertToRaid()
     if not self.needRaid then return false end
+    if InCombatLockdown and InCombatLockdown() then return false end
     if IsInRaid and IsInRaid() then
         self.needRaid = false
         self.waitingForRaid = false
@@ -1311,7 +1713,7 @@ function GroupInvite:TryConvertToRaid()
         if not self.convertSent then
             self.convertSent = true
             self.convertDeadline = GetTime() + CONVERT_TIMEOUT
-            ns.Print(L.INVITE_CONVERTING)
+            ns.Feedback(L.INVITE_CONVERTING, "info")
             DoConvertToRaid()
         end
         return true
@@ -1322,7 +1724,7 @@ end
 function GroupInvite:Step()
     if #self.pending == 0 then
         self:Stop()
-        ns.Print(L.INVITE_DONE)
+        ns.Feedback(L.INVITE_DONE, "success")
         return
     end
     if InCombatLockdown and InCombatLockdown() then return end
@@ -1333,10 +1735,16 @@ function GroupInvite:Step()
             self.waitingForRaid = false
         else
             local num = GetNumGroupMembers and GetNumGroupMembers() or 0
-            if num >= 2 and UnitIsGroupLeader and UnitIsGroupLeader("player") then
+            local isLeader = UnitIsGroupLeader and UnitIsGroupLeader("player")
+            if num >= 2 and not isLeader then
+                ns.Feedback(L.INVITE_NOT_LEADER, "error")
+                self:Stop()
+                return
+            end
+            if num >= 2 and isLeader then
                 -- Conversion sent but never landed (rejected, lag, lost lead): stop instead of spinning forever.
                 if self.convertSent and GetTime() > self.convertDeadline then
-                    ns.Print(L.INVITE_CONVERT_FAILED)
+                    ns.Feedback(L.INVITE_CONVERT_FAILED, "error")
                     self:Stop()
                     return
                 end
@@ -1349,9 +1757,9 @@ function GroupInvite:Step()
                 if not self.waitingForRaid then
                     self.waitingForRaid = true
                     self.waitDeadline = GetTime() + 60
-                    ns.Print(L.INVITE_WAIT_RAID)
+                    ns.Feedback(L.INVITE_WAIT_RAID, "info")
                 elseif GetTime() > self.waitDeadline then
-                    ns.Print(L.INVITE_TIMEOUT)
+                    ns.Feedback(L.INVITE_TIMEOUT, "error")
                     self:Stop()
                 end
                 return
@@ -1359,7 +1767,7 @@ function GroupInvite:Step()
         end
     end
 
-    local inGroupSet = GetCurrentGroupMembersSet()
+    local inGroupSet = ns.GetCurrentGroupMembersSet()
     local nextName
     while #self.pending > 0 do
         local candidate = table.remove(self.pending, 1)
@@ -1370,7 +1778,7 @@ function GroupInvite:Step()
     end
     if not nextName then
         self:Stop()
-        ns.Print(L.INVITE_DONE)
+        ns.Feedback(L.INVITE_DONE, "success")
         return
     end
 
@@ -1385,28 +1793,59 @@ end
 
 function GroupInvite:InviteEventPresent(eventId)
     if ns.demoStore then
-        ns.Print(L.DEMO_BLOCKED)
+        ns.Feedback(L.DEMO_BLOCKED, "error")
         return 0
     end
+    local events = ns:Events()
+    local ev = events and events[eventId]
+    local maxSize = ns.GetEventMaxSize(ev)
+    local isDungeon = (maxSize ~= nil and maxSize <= 5)
+
     local roster = ns:GetEventRoster(eventId)
-    local inGroupSet, currentSize = GetCurrentGroupMembersSet()
+    local inGroupSet, currentSize = ns.GetCurrentGroupMembersSet()
     local toInvite = {}
+    local skippedOffline = 0
     for _, rv in ipairs(roster.yes) do
         if rv.player ~= ns.me and not inGroupSet[rv.player] then
-            toInvite[#toInvite + 1] = rv.player
+            if ns:IsPlayerOnline(rv.player) == false then
+                skippedOffline = skippedOffline + 1
+            else
+                toInvite[#toInvite + 1] = rv.player
+            end
         end
     end
     if #toInvite == 0 then
-        ns.Print(L.INVITE_NONE)
+        ns.Feedback(skippedOffline > 0 and L.INVITE_ALL_OFFLINE or L.INVITE_NONE, "info")
         return 0
+    end
+
+    -- Never auto-convert a 5-player dungeon into a raid when >5 players signed up.
+    local inRaid = IsInRaid and IsInRaid()
+    local cappedForDungeon = false
+    if isDungeon and not inRaid and (currentSize + #toInvite > 5) then
+        local room = math.max(0, 5 - currentSize)
+        if room == 0 then
+            ns.Feedback(L.INVITE_DUNGEON_FULL, "info")
+            return 0
+        end
+        while #toInvite > room do
+            table.remove(toInvite)
+        end
+        cappedForDungeon = true
     end
 
     self:Stop()
     local totalToInvite = #toInvite
     self.pending = toInvite
     local total = currentSize + totalToInvite
-    self.needRaid = (total > 5) and not (IsInRaid and IsInRaid())
-    ns.Print(string.format(L.INVITE_STARTED, totalToInvite))
+    self.needRaid = (not isDungeon) and (total > 5) and not inRaid
+    if cappedForDungeon then
+        ns.Feedback(string.format(L.INVITE_DUNGEON_CAP, totalToInvite), "info")
+    elseif skippedOffline > 0 then
+        ns.Feedback(string.format(L.INVITE_STARTED_OFFLINE, totalToInvite, skippedOffline), "info")
+    else
+        ns.Feedback(string.format(L.INVITE_STARTED, totalToInvite), "info")
+    end
 
     if self.needRaid then
         self:TryConvertToRaid()
@@ -1432,6 +1871,7 @@ ns.MAX_GUILD_RANK = 9 -- WoW guilds have at most 10 ranks (indexes 0..9)
 
 function ns:GetRelayTrust()
     local key = self:GuildKey()
+    if key then MigrateGuildKey(self, key) end
     local t = key and self.db and self.db.relayTrust and self.db.relayTrust[key]
     if type(t) ~= "table" or not ns.RELAY_MODES[t.mode] then return "guild", nil end
     if t.mode == "rank" then return "rank", t.maxRank end
@@ -1442,6 +1882,7 @@ end
 function ns:SetRelayTrust(mode, maxRank)
     local key = self:GuildKey()
     if not key or key == ns.DEMO_GUILD_KEY or not self.db then return nil, "no_guild" end
+    MigrateGuildKey(self, key)
     if not ns.RELAY_MODES[mode] then return nil, "bad_mode" end
     if mode == "rank" then
         maxRank = tonumber(maxRank)
@@ -1505,8 +1946,20 @@ end
 -- Guild Roster Tracking (accept whispers only from guild members)
 ---------------------------------------------------------------------------
 ns.roster = {}
+ns.rosterOnline = {}   -- normalized name -> true when currently online in guild roster
 ns.rosterRank = {}     -- normalized name -> guild rank index (0 = Guild Master)
 ns.rosterRankName = {} -- rank index -> rank name (fallback when GuildControl API is missing)
+
+-- true = online, false = known guild member confirmed offline, nil = unknown (roster not loaded or not listed)
+function ns:IsPlayerOnline(name)
+    if not name or name == "" then return nil end
+    if name == self.me then return true end
+    if self.demoStore then
+        return self.demoStore.online and (self.demoStore.online[name] == true) or false
+    end
+    if not self.roster[name] then return nil end
+    return self.rosterOnline[name] == true
+end
 
 local lastRosterCount = -1
 function ns:UpdateRoster()
@@ -1518,6 +1971,7 @@ function ns:UpdateRoster()
         end
     end
     wipe(self.roster)
+    wipe(self.rosterOnline)
     wipe(self.rosterRank)
     wipe(self.rosterRankName)
     local myGuid = UnitGUID and UnitGUID("player")
@@ -1533,6 +1987,7 @@ function ns:UpdateRoster()
         local norm = ns.Normalize(name)
         if norm then
             self.roster[norm] = true
+            if isOnline then self.rosterOnline[norm] = true end
             if guid then anyGuid = true end
             if myGuid and guid == myGuid then
                 byGuid = norm
@@ -1558,6 +2013,7 @@ function ns:UpdateRoster()
     -- member with my first name, level and class) only when the roster carries no GUID at all.
     self.rosterSelf = byGuid or (not anyGuid and metaCount == 1 and byMeta) or nil
     if self.me then self:ResolveMe() end
+    self:Refresh()
 end
 
 ---------------------------------------------------------------------------
@@ -1654,8 +2110,15 @@ function ns:ResolveMe()
     local n = 0
     local short = self.shortMe
     if short and short ~= full and self.db then
-        -- Every guild store, current guild known or not, demo running or not (real db only).
-        for _, g in pairs(self.db.guilds) do n = n + RenameInStore(g, short, full) end
+        -- Scope to the active guild store only (other guilds on this account may belong to alts).
+        local key = self:GuildKey()
+        if key and key ~= ns.DEMO_GUILD_KEY then
+            MigrateGuildKey(self, key)
+            local g = self.db.guilds[key]
+            if type(g) == "table" then
+                n = RenameInStore(g, short, full)
+            end
+        end
         if firstTime then ns.Debug("my name: %q -> %q (%d records renamed)", short, full, n) end
     end
     local ghosts = self:RenameShortNameGhosts()
@@ -1729,6 +2192,17 @@ if CreateFrame then
         elseif event == "PLAYER_GUILD_UPDATE" then
             local unit = ...
             if unit == nil or unit == "player" then
+                -- Immediately invalidate cached guild roster so former guildmates cannot whisper
+                -- or inject relays while the new guild roster is loading.
+                wipe(ns.roster)
+                wipe(ns.rosterOnline)
+                wipe(ns.rosterRank)
+                wipe(ns.rosterRankName)
+                if C_GuildInfo and C_GuildInfo.GuildRoster then
+                    C_GuildInfo.GuildRoster()
+                elseif GuildRoster then
+                    GuildRoster()
+                end
                 if C_Timer and C_Timer.After then
                     C_Timer.After(2, function()
                         if ns.Comm then ns.Comm:Hello() end
@@ -1862,6 +2336,12 @@ if SlashCmdList then
         end
         if msg == "help" or msg == "guide" then
             if ns.UI and ns.UI.OpenHelp then ns.UI:OpenHelp() end
+            return
+        end
+        if msg == "minimap" then
+            if ns.Integration and ns.Integration.ToggleMinimap then
+                ns.Integration:ToggleMinimap()
+            end
             return
         end
         local langArg = msg:match("^lang%s*(.*)$")

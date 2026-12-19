@@ -1,5 +1,5 @@
--- ScheduleWoW v0.2: Access points in Blizzard UI (minimap button + Planner button).
--- Note: Direct tab hooking via /fstack is intentionally out of scope for v0.2.
+-- ScheduleWoW v0.7: Access points in Blizzard UI (circular masked minimap button with right-click
+-- quick menu + Planner button with tooltip on Group Finder / Guild frames).
 local _, ns = ...
 local L = ns.L
 
@@ -21,11 +21,80 @@ local function AttachTo(name)
     b:SetText(L.TAB)
     b:SetPoint("TOPRIGHT", parent, "BOTTOMRIGHT", -6, 2)
     b:SetScript("OnClick", function() ns.UI:ShowNextTo(parent) end)
+    b:SetScript("OnEnter", function(selfBtn)
+        GameTooltip:SetOwner(selfBtn, "ANCHOR_TOP")
+        GameTooltip:AddLine(L.TITLE, 1, 0.82, 0)
+        GameTooltip:AddLine(L.TOOLTIP_PLANNER_BTN, 1, 1, 1)
+        GameTooltip:Show()
+    end)
+    b:SetScript("OnLeave", function() GameTooltip:Hide() end)
 end
 
 function Integration:TryAttach()
     for _, n in ipairs(GROUP_FRAMES) do AttachTo(n) end
     for _, n in ipairs(GUILD_FRAMES) do AttachTo(n) end
+end
+
+function Integration:OpenMinimapMenu(anchor)
+    local Theme = ns.Theme
+    if not (Theme and Theme.ContextMenu) then
+        if ns.UI then ns.UI:Toggle() end
+        return
+    end
+    local items = {
+        { title = L.TITLE },
+        { text = L.TAB_EVENTS, func = function()
+            if ns.UI then
+                ns.UI:Create()
+                if not ns.UI.frame:IsShown() then ns.UI:Toggle() end
+                ns.UI:SelectTab(2)
+            end
+        end },
+        { text = L.TAB_DISPOS, func = function()
+            if ns.UI then
+                ns.UI:Create()
+                if not ns.UI.frame:IsShown() then ns.UI:Toggle() end
+                ns.UI:SelectTab(1)
+            end
+        end },
+        { divider = true },
+        { text = L.SYNC_NOW, func = function()
+            ns.Feedback(L.SYNCING, "info")
+            if ns.Comm then ns.Comm:Hello(true) end
+        end },
+        { text = (ns.Demo and ns.Demo:IsActive()) and L.HELP_DEMO_EXIT or L.HELP_DEMO, func = function()
+            if ns.Demo then ns.Demo:Toggle() end
+        end },
+        { divider = true },
+        { text = L.SHOW_MINIMAP, checkbox = true,
+            checked = function() return not (ns.db and ns.db.minimap and ns.db.minimap.hide) end,
+            func = function() Integration:ToggleMinimap() end },
+    }
+    if not Theme.ContextMenu(anchor, items) and ns.UI then
+        ns.UI:Toggle()
+    end
+end
+
+function Integration:SetMinimapShown(show)
+    local db = ns.db and ns.db.minimap
+    if not db then return end
+    db.hide = not show
+    if show then
+        if not self.minimapButton then
+            self:CreateMinimapButton()
+        end
+        if self.minimapButton then self.minimapButton:Show() end
+        ns.Feedback(L.MINIMAP_SHOWN, "info")
+    else
+        if self.minimapButton then self.minimapButton:Hide() end
+        ns.Feedback(L.MINIMAP_HIDDEN, "info")
+    end
+end
+
+function Integration:ToggleMinimap()
+    local db = ns.db and ns.db.minimap
+    if not db then return end
+    self:SetMinimapShown(db.hide == true)
 end
 
 function Integration:CreateMinimapButton()
@@ -40,14 +109,18 @@ function Integration:CreateMinimapButton()
     b:RegisterForDrag("LeftButton")
     b:SetHighlightTexture("Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight")
 
-    local icon = b:CreateTexture(nil, "BACKGROUND")
+    local icon = b:CreateTexture(nil, "ARTWORK")
     icon:SetTexture(ns.LOGO)
-    icon:SetSize(20, 20)
-    icon:SetPoint("TOPLEFT", 7, -5)
+    icon:SetSize(22, 22)
+    icon:SetPoint("TOPLEFT", 5, -5)
+
     local border = b:CreateTexture(nil, "OVERLAY")
     border:SetTexture("Interface\\Minimap\\MiniMap-TrackingBorder")
     border:SetSize(53, 53)
     border:SetPoint("TOPLEFT")
+
+    b:SetScript("OnMouseDown", function() icon:SetPoint("TOPLEFT", 6, -6) end)
+    b:SetScript("OnMouseUp", function() icon:SetPoint("TOPLEFT", 5, -5) end)
 
     local atan2 = math.atan2 or math.atan
     local function Place()
@@ -67,11 +140,18 @@ function Integration:CreateMinimapButton()
         end)
     end)
     b:SetScript("OnDragStop", function(selfBtn) selfBtn:SetScript("OnUpdate", nil) end)
-    b:SetScript("OnClick", function() ns.UI:Toggle() end)
+    b:SetScript("OnClick", function(selfBtn, button)
+        if button == "RightButton" then
+            Integration:OpenMinimapMenu(selfBtn)
+        elseif ns.UI then
+            ns.UI:Toggle()
+        end
+    end)
     b:SetScript("OnEnter", function(selfBtn)
         GameTooltip:SetOwner(selfBtn, "ANCHOR_LEFT")
         GameTooltip:AddLine(L.TITLE, 1, 0.82, 0)
         GameTooltip:AddLine(L.TOOLTIP_CLICK, 1, 1, 1)
+        GameTooltip:AddLine(L.TOOLTIP_RIGHT_CLICK, 0.9, 0.9, 0.9)
         GameTooltip:AddLine(L.TOOLTIP_DRAG, 0.6, 0.6, 0.6)
         GameTooltip:Show()
     end)

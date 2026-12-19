@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.7.0
+
+- **Security & sync hardening:**
+  - Relays now verify the record owner is in the guild roster, cap relayed authors per guild (1000), whitelist class tokens, and strictly reject `NaN`/float/malformed wire numbers (protecting `SavedVariables`).
+  - Direct records from their owner now evict oldest relayed tombstones when at quota, preventing targeted tombstone quota-poisoning.
+  - Blocked silent same-revision `extraInstances` relay injection against direct records.
+  - Added backward-compatible per-owner `2D` digests to eliminate `(maxRev, count)` reconciliation blind spots (v0.4–v0.6 clients still interoperate seamlessly).
+  - Split outbound traffic into priority queues (`GUILD` live broadcasts ahead of `WHISPER` sync dumps), armed `SYNC_WINDOW` on actual `2E` transmit (combat-safe), refreshed summary TTL on incoming frames, skipped whispers to offline peers, and stopped retrying permanent send errors.
+  - Scoped Forever `ResolveMe()` migration to the active guild store only, included realm in `GuildKey()` (with transparent migration from v0.6 keys), cleared cached roster immediately on `PLAYER_GUILD_UPDATE`, and kept check-ins whose event has not arrived yet for 120 s after they are received before pruning them as orphans.
+- **Gameplay, sharing & online status:**
+  - 1-click **Announce /g** (byte-safe, 10 s anti double-click cooldown) and **Discord** copy modal (with native `<t:unix:F>` timestamps, `@everyone`/`@here` neutralized) on event details and quick menus.
+  - Live **Online / Offline** dots and **In group** badges on Guild Availability and Event Roster rows; "Invite all signed up" skips offline players and never converts 5-player dungeons to raids when more than 5 sign up.
+- **Smart heatmap & Availability upgrades:**
+  - Filter both the guild heatmap and side list by **Role**, **Type**, **Level** (`All / My lvl / 60`), and **Group target** (`5p / 10p / 20p`), with clickable gold edge markers showing scheduled events on the Availability grid.
+  - Events no longer force a specific instance: **Any raid / Any dungeon (decide later)** is the default and the last pick can be unchecked (shown as a plain "Raid" / "Dungeon" event, compatible with older versions).
+  - Fast searchable instance picker with **Dungeons / Raids** sub-tabs and a **"My level"** toggle in both the Slot Editor and Create Event modal.
+  - Added **+ Add Slot** button and a safe right-click context menu on availability slots (Edit / Duplicate to tomorrow / Delete).
+- **Visual identity & UI/UX polish:**
+  - Recolored the ScheduleWoW crest to an Azeroth midnight-blue & gold palette, used it in the main window portrait, and masked the minimap button cleanly with a right-click quick menu (`/sw minimap` and Settings toggle).
+  - Clean matte dialog backgrounds (fixing speckled stone textures), offset modal close buttons, distinct Cancel/Delete/Save button hierarchy, deeper contrast over event artwork, compact abbreviations on narrow overlapping event cards, dimmed ended events, live duration readout, visible **[DEMO]** header banner, WoW Key Binding (`Bindings.xml`), UI scale & language options in Settings, and fixes for past-day clicks, last-role uncheck, `XX:55` clock label overlap, and tooltip caps.
+
 ## 0.6.0
 
 - **Dungeon artwork:** the event detail shows the instance in the background: the loading screen of each Forever dungeon and raid, the Encounter Journal painting of the classic ones, framed to keep the subject in view. For an event with several instances, the first one is shown; custom events keep a plain header. The images come from the game client, so the addon does not grow.

@@ -1,0 +1,7 @@
+<Bindings>
+    <Binding name="SCHEDULEWOW_TOGGLE" header="SCHEDULEWOW">
+        if SlashCmdList and SlashCmdList.SCHEDULEWOW then
+            SlashCmdList.SCHEDULEWOW("")
+        end
+    </Binding>
+</Bindings>

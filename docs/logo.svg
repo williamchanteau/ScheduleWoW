@@ -1,17 +1,42 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="400" height="400" viewBox="0 0 400 400">
-  <rect width="400" height="400" rx="72" fill="#101931"/>
-  <path fill="#41efd0" d="M42 133V99Q42 68 73 68H88V91A31 31 0 0 0 150 91V68H250V91A31 31 0 0 0 312 91V68H327Q358 68 358 99V133Z"/>
-  <g fill="#fff5dd">
-    <rect x="102" y="37" width="34" height="71" rx="17"/>
-    <rect x="264" y="37" width="34" height="71" rx="17"/>
-    <path d="M42 149H358V305Q358 334 329 334H255L200 369 145 334H71Q42 334 42 305Z"/>
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="45%" r="55%">
+      <stop offset="0%" stop-color="#1e3666"/>
+      <stop offset="100%" stop-color="#0a1224"/>
+    </radialGradient>
+    <linearGradient id="ring" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f4ce70"/>
+      <stop offset="100%" stop-color="#94681e"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f7d068"/>
+      <stop offset="100%" stop-color="#c0861e"/>
+    </linearGradient>
+    <linearGradient id="parch" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#faf0d6"/>
+      <stop offset="100%" stop-color="#e4d0a6"/>
+    </linearGradient>
+    <linearGradient id="check" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffe06e"/>
+      <stop offset="100%" stop-color="#e2a826"/>
+    </linearGradient>
+  </defs>
+  <rect width="400" height="400" rx="72" fill="url(#bg)"/>
+  <circle cx="200" cy="200" r="175" fill="none" stroke="url(#ring)" stroke-width="6" opacity="0.82"/>
+  <g transform="translate(200 202) scale(0.72) translate(-200 -200)">
+    <path fill="url(#gold)" d="M42 133V99Q42 68 73 68H88V91A31 31 0 0 0 150 91V68H250V91A31 31 0 0 0 312 91V68H327Q358 68 358 99V133Z"/>
+    <g fill="url(#parch)">
+      <rect x="102" y="37" width="34" height="71" rx="17"/>
+      <rect x="264" y="37" width="34" height="71" rx="17"/>
+      <path d="M42 149H358V305Q358 334 329 334H255L200 369 145 334H71Q42 334 42 305Z"/>
+    </g>
+    <g fill="#0f1c38">
+      <circle cx="105" cy="217" r="23"/>
+      <circle cx="295" cy="217" r="23"/>
+      <circle cx="200" cy="201" r="32"/>
+      <path d="M72 266Q94 242 133 258V304H72ZM328 266Q306 242 267 258V304H328Z"/>
+      <path d="M148 265Q200 223 252 265V306L200 339 148 306Z"/>
+    </g>
+    <path d="M168 282 181 269 196 284 224 256 237 269 196 310Z" fill="url(#check)"/>
   </g>
-  <g fill="#101931">
-    <circle cx="105" cy="217" r="23"/>
-    <circle cx="295" cy="217" r="23"/>
-    <circle cx="200" cy="201" r="32"/>
-    <path d="M72 266Q94 242 133 258V304H72ZM328 266Q306 242 267 258V304H328Z"/>
-    <path d="M148 265Q200 223 252 265V306L200 339 148 306Z"/>
-  </g>
-  <path d="M168 282 181 269 196 284 224 256 237 269 196 310Z" fill="#41efd0"/>
 </svg>

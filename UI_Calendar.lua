@@ -1,7 +1,8 @@
--- ScheduleWoW v0.3: Main window, 2 top sub-tabs (Dispos / Events), Tab 1 weekly availability
--- grid (shared Theme week grid + guild heatmap), drag to create / move / resize slots,
--- Slot Editor (time steppers, roles, activities, instance picker, custom text, inline errors),
--- Guild Availability side panel (role / type / time filters, linked hover), toasts with Undo.
+-- ScheduleWoW v0.7: Main window, 2 top sub-tabs (Events / Dispos), Tab 1 weekly availability
+-- grid (smart filterable guild heatmap + scheduled event markers), drag to create / move / resize
+-- slots, Slot Editor (time steppers, roles, activities, searchable/level-filtered instance picker),
+-- Guild Availability side panel (role / type / level / group-goal filters, online/group badges),
+-- demo banner, expanded settings menu, and toasts with Undo.
 local _, ns = ...
 local L = ns.L
 local Theme = ns.Theme
@@ -83,6 +84,7 @@ function UI:SelectTab(index)
     if self.eventsLeft then self.eventsLeft:SetShown(not isDispos) end
     if self.eventsSide then self.eventsSide:SetShown(not isDispos) end
     if self.newEventBtn then self.newEventBtn:SetShown(not isDispos) end
+    if self.newSlotBtn then self.newSlotBtn:SetShown(isDispos) end
     self.helpText:SetText(isDispos and L.HELP_DISPOS or L.HELP_EVENTS)
 
     self:CloseDialogs()
@@ -102,6 +104,7 @@ function UI:CloseDialogs()
     if self.settingsDialog then self.settingsDialog:Hide() end
     if self.helpDialog then self.helpDialog:Hide() end
     if ns.EventsUI and ns.EventsUI.modal then ns.EventsUI.modal:Hide() end
+    if ns.EventsUI and ns.EventsUI.discordDialog then ns.EventsUI.discordDialog:Hide() end
 end
 
 function UI:CancelDrags()
@@ -164,7 +167,7 @@ end
 local function ApplyRelaySelection(mode, rank)
     local ok, err = ns:SetRelayTrust(mode, rank)
     if not ok then
-        UI:Notify(L.RELAY_SETTING_LABEL .. " : " .. tostring(err), "error")
+        UI:Notify(string.format(L.RELAY_LABEL_FMT, tostring(err)), "error")
         return false
     end
     UI:Notify(string.format(L.RELAY_CURRENT, ns:DescribeRelayTrust()), "success")
@@ -174,6 +177,18 @@ end
 local function ToggleMotion()
     ns.db.reduceMotion = not ns.db.reduceMotion
     UI:RequestRefresh()
+end
+
+local function ApplyUIScale(scale)
+    if ns.db then ns.db.uiScale = scale end
+    if f and f.SetScale then f:SetScale(scale) end
+end
+
+local function ApplyLanguage(code)
+    if not ns.db then return end
+    ns.db.locale = code or nil
+    if ns.SetLocale then ns.SetLocale(ns.db.locale) end
+    UI:Notify(string.format(L.LANG_SET, ns.locale), "info")
 end
 
 function UI:BuildSettingsItems()
@@ -195,12 +210,64 @@ function UI:BuildSettingsItems()
         items[#items + 1] = { divider = true }
     end
     items[#items + 1] = { title = L.SETTINGS }
+    -- Keep Animations as the first checkbox item in Settings.
     items[#items + 1] = {
         text = L.ANIMATIONS,
         checkbox = true,
-        checked = function() return not ns.db.reduceMotion end,
+        checked = function() return not (ns.db and ns.db.reduceMotion) end,
         func = ToggleMotion,
     }
+    if ns.Integration and ns.Integration.ToggleMinimap then
+        items[#items + 1] = {
+            text = L.SHOW_MINIMAP,
+            checkbox = true,
+            checked = function() return not (ns.db and ns.db.minimap and ns.db.minimap.hide) end,
+            func = function() ns.Integration:ToggleMinimap() end,
+        }
+    end
+    items[#items + 1] = { divider = true }
+    items[#items + 1] = { title = L.UI_SCALE }
+    for _, sc in ipairs({ 0.85, 0.95, 1.0, 1.1 }) do
+        items[#items + 1] = {
+            text = string.format("%d%%", math.floor(sc * 100 + 0.5)),
+            radio = true,
+            checked = function() return math.abs(((ns.db and ns.db.uiScale) or 1.0) - sc) < 0.01 end,
+            func = function() ApplyUIScale(sc) end,
+        }
+    end
+    items[#items + 1] = { divider = true }
+    items[#items + 1] = { title = L.LANG_SETTING }
+    for _, lo in ipairs({
+        { label = L.LANG_AUTO, code = false },
+        { label = L.LANG_EN,   code = "enUS" },
+        { label = L.LANG_FR,   code = "frFR" },
+    }) do
+        items[#items + 1] = {
+            text = lo.label,
+            radio = true,
+            checked = function()
+                local cur = ns.db and ns.db.locale or false
+                return cur == lo.code
+            end,
+            func = function() ApplyLanguage(lo.code) end,
+        }
+    end
+    items[#items + 1] = { divider = true }
+    if ns:GuildKey() and not (ns.Demo and ns.Demo:IsActive()) then
+        items[#items + 1] = {
+            text = L.SYNC_NOW,
+            func = function()
+                UI:Notify(L.SYNCING, "info")
+                if ns.Comm then ns.Comm:Hello(true) end
+            end,
+        }
+    end
+    if ns.Demo then
+        items[#items + 1] = {
+            text = ns.Demo:IsActive() and L.HELP_DEMO_EXIT or L.HELP_DEMO,
+            func = function() ns.Demo:Toggle() end,
+        }
+    end
     return items
 end
 
@@ -352,9 +419,15 @@ function UI:Create()
 
     f = Theme.CreateMainWindow("ScheduleWoWFrame", L.TITLE, Theme.FRAME_W, Theme.FRAME_H)
     self.frame = f
-    self.filterRole = 0  -- 0 = All, or bitmask 1/2/4
-    self.filterCat = 0   -- 0 = All, or bitmask 1/2/4
-    self.filterTime = nil -- { s, e } from a clicked heat segment
+    self.filterRole = 0      -- 0 = All, or bitmask 1/2/4
+    self.filterCat = 0       -- 0 = All, or bitmask 1/2/4
+    self.filterLevel = "all" -- "all" | "near" | "60"
+    self.groupTarget = 5     -- 5 | 10 | 20
+    self.filterTime = nil    -- { s, e } from a clicked heat segment
+
+    if ns.db and ns.db.uiScale and f.SetScale then
+        f:SetScale(ns.db.uiScale)
+    end
 
     -- Remembered position (only once the player moved the window)
     local pos = ns.db and ns.db.window
@@ -384,7 +457,7 @@ function UI:Create()
     tab1:SetPoint("BOTTOMLEFT", tab2, "BOTTOMRIGHT", 4, 0)
     self.tabs[1], self.tabs[2] = tab1, tab2
 
-    -- "+ New Event" (Events tab)
+    -- "+ New Event" (Events tab) & "+ Add Slot" (Availability tab)
     local newEvBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
     newEvBtn:SetSize(176, 22)
     newEvBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -Theme.PAD_X, -32)
@@ -394,6 +467,37 @@ function UI:Create()
     end)
     newEvBtn:Hide()
     self.newEventBtn = newEvBtn
+
+    local newSlotBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+    newSlotBtn:SetSize(176, 22)
+    newSlotBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -Theme.PAD_X, -32)
+    newSlotBtn:SetText(L.NEW_AVAILABILITY)
+    newSlotBtn:SetScript("OnClick", function() UI:OpenQuickNewSlot() end)
+    newSlotBtn:Hide()
+    self.newSlotBtn = newSlotBtn
+
+    -- Visible [DEMO] pill + Exit button in the header bar while demo mode is active
+    local demoBanner = CreateFrame("Frame", nil, f)
+    demoBanner:SetSize(134, 22)
+    demoBanner:SetPoint("LEFT", tab1, "RIGHT", 14, 1)
+    Theme.Tex(demoBanner, "BACKGROUND", { 0.42, 0.28, 0.06, 0.94 }):SetAllPoints()
+    Theme.Border(demoBanner, C.BORDER_GOLD, 0.95)
+    local demoLbl = Theme.Font(demoBanner, "GameFontNormalSmall", C.GOLD)
+    demoLbl:SetPoint("LEFT", 8, 0)
+    demoLbl:SetText(L.DEMO_BADGE)
+    local demoExit = Theme.Chip(demoBanner, L.DEMO_EXIT_SHORT, 58, 18, function()
+        if ns.Demo then ns.Demo:Stop() end
+    end)
+    demoExit:SetPoint("RIGHT", -2, 0)
+    demoBanner:EnableMouse(true)
+    demoBanner:SetScript("OnEnter", function(selfB)
+        GameTooltip:SetOwner(selfB, "ANCHOR_BOTTOM")
+        GameTooltip:AddLine(L.DEMO_BADGE_TIP, 1, 0.9, 0.6, true)
+        GameTooltip:Show()
+    end)
+    demoBanner:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    demoBanner:Hide()
+    self.demoBanner = demoBanner
 
     -- Week navigation bar (mouse wheel over it changes week)
     local navTopY = -62
@@ -424,7 +528,7 @@ function UI:Create()
     self.prevB:SetScript("OnClick", function() UI:ChangeWeek(-1) end)
 
     local todayB = CreateFrame("Button", nil, navBar, "UIPanelButtonTemplate")
-    todayB:SetSize(96, 22)
+    todayB:SetSize(104, 22)
     todayB:SetText(L.TODAY)
     todayB:SetPoint("RIGHT", self.prevB, "LEFT", -6, 0)
     todayB:SetScript("OnClick", function()
@@ -477,7 +581,10 @@ function UI:Create()
         h:SetScript("OnEnter", function(selfH) Theme.HoverIn(selfH.hl) end)
         h:SetScript("OnLeave", function(selfH) Theme.HoverOut(selfH.hl) end)
         h:SetScript("OnClick", function()
-            if ns.EventsUI and UI.activeTab == 2 then ns.EventsUI.selectedEventId = nil end
+            if ns.EventsUI and UI.activeTab == 2 then
+                ns.EventsUI.selectedEventId = nil
+                ns.EventsUI.filterDay = (ns.EventsUI.filterDay == UI.days[i]) and nil or UI.days[i]
+            end
             UI:SelectDay(i)
         end)
         self.headers[i] = h
@@ -526,7 +633,7 @@ function UI:Create()
         GameTooltip:SetOwner(selfBtn, "ANCHOR_TOPLEFT")
         GameTooltip:AddLine(L.SETTINGS, 1, 0.82, 0)
         if ns:GuildKey() then
-            GameTooltip:AddLine(L.RELAY_SETTING_LABEL .. " : " .. ns:DescribeRelayTrust(), 1, 1, 1, true)
+            GameTooltip:AddLine(string.format(L.RELAY_LABEL_FMT, ns:DescribeRelayTrust()), 1, 1, 1, true)
             GameTooltip:AddLine(L.RELAY_SETTING_HELP, 0.75, 0.78, 0.85, true)
         else
             GameTooltip:AddLine(L.NOT_IN_GUILD, 1, 0.35, 0.35, true)
@@ -667,6 +774,56 @@ function UI:CreateDisposGrid(parent)
     self.blockPool = Theme.Pool(function() return UI:CreateSlotBlock() end)
 end
 
+-- Opens the slot editor for a sensible default time on the currently selected day.
+function UI:OpenQuickNewSlot()
+    local now = Theme.Now()
+    local d0 = self.selectedDay or Theme.DayStart(now)
+    if d0 < Theme.DayStart(now) then d0 = Theme.DayStart(now) end
+    local s = ns.WallClock(d0, 20 * 60)
+    local e = ns.WallClock(d0, 23 * 60)
+    if s <= now then
+        s = math.ceil((now + 900) / 900) * 900
+        e = s + 2 * 3600
+    end
+    if s > now + ns.MAX_AHEAD then self:Notify(L.TOO_FAR, "error") return end
+    self:OpenEditor(nil, s, e)
+end
+
+function UI:DuplicateSlotNextDay(rec)
+    if not rec or rec.deleted then return end
+    local now = Theme.Now()
+    local d0 = Theme.DayStart(rec.startTs)
+    local nextDay = Theme.AddDays(d0, 1)
+    local startMin = ns.MinuteOfDay(rec.startTs, d0)
+    local dur = rec.endTs - rec.startTs
+    local newStart = ns.WallClock(nextDay, startMin)
+    local newEnd = newStart + dur
+    if newStart > now + ns.MAX_AHEAD then
+        self:Notify(L.TOO_FAR, "error")
+        return
+    end
+    local roles = (rec.roles or 0) > 0 and rec.roles or (ns.db.lastRoles or ns.ROLE_DPS)
+    local res = ns:AddMySlot(newStart, newEnd, {
+        roles = roles, cats = rec.cats, instances = rec.instances, customText = rec.customText,
+    })
+    if res then self:Notify(L.SLOT_SAVED, "success") end
+end
+
+function UI:OpenSlotMenu(block)
+    local rec = block.rec
+    if not rec then return end
+    local items = {
+        { title = Theme.HM(rec.startTs) .. " - " .. Theme.HM(rec.endTs) },
+        { text = L.EDIT, func = function() UI:OpenEditor(rec) end },
+        { text = L.DUPLICATE_TOMORROW, func = function() UI:DuplicateSlotNextDay(rec) end },
+        { divider = true },
+        { text = L.DELETE, func = function() UI:DeleteSlotWithUndo(rec, block) end },
+    }
+    if not Theme.ContextMenu(block, items) then
+        self:OpenEditor(rec)
+    end
+end
+
 -- Validates a drag-created range and opens the editor in draft mode.
 function UI:OnGridCreate(i, lo, hi)
     local d0 = self.days[i]
@@ -765,7 +922,7 @@ function UI:CreateSlotBlock()
         end
         if not selfBtn.rec then return end
         if button == "RightButton" then
-            UI:DeleteSlotWithUndo(selfBtn.rec, selfBtn)
+            UI:OpenSlotMenu(selfBtn)
         else
             UI:OpenEditor(selfBtn.rec)
         end
@@ -868,7 +1025,16 @@ function UI:RenderSlots()
         end
     end
 
-    local perDay = g:RenderHeat(self.days, slots, { exclude = ns.me, maxAlpha = 0.26, isNew = IsNew })
+    local perDay = g:RenderHeat(self.days, slots, {
+        exclude = ns.me,
+        maxAlpha = 0.26,
+        filterRole = self.filterRole,
+        filterCat = self.filterCat,
+        filterLevel = self.filterLevel,
+        groupTarget = self.groupTarget,
+        isNew = IsNew,
+    })
+    g:RenderEventMarkers(self.days, ns:Events())
     self:SetHeaderBadges(perDay)
     -- Remember only what this week actually displays, and forget records that no longer exist
     local wStart, wEnd = self.days[1], Theme.AddDays(self.days[7], 1)
@@ -1100,20 +1266,25 @@ function UI:CreateDisposSide(parent)
     roleLbl:SetPoint("TOPLEFT", 8, -50)
     roleLbl:SetText(L.FILTER_ROLE)
 
+    local function OnFilterChanged()
+        UI:UpdateFilterButtons()
+        UI:RenderSlots()
+        UI:RenderGuildList()
+        Theme.FadeIn(UI.sideContent, 0.15)
+    end
+
     self.roleFilterBtns = {}
     local roleOpts = {
         { bit = 0, label = L.ALL, w = 44 },
-        { bit = ns.ROLE_TANK, label = ns.RoleIconsInline(ns.ROLE_TANK, 12) .. " " .. L.ROLE_TANK, w = 60 },
-        { bit = ns.ROLE_HEAL, label = ns.RoleIconsInline(ns.ROLE_HEAL, 12) .. " " .. L.ROLE_HEAL, w = 74 },
-        { bit = ns.ROLE_DPS,  label = ns.RoleIconsInline(ns.ROLE_DPS, 12)  .. " " .. L.ROLE_DPS,  w = 60 },
+        { bit = ns.ROLE_TANK, label = ns.RoleIconsInline(ns.ROLE_TANK, 12) .. " " .. L.ROLE_TANK, w = 64 },
+        { bit = ns.ROLE_HEAL, label = ns.RoleIconsInline(ns.ROLE_HEAL, 12) .. " " .. L.ROLE_HEAL, w = 64 },
+        { bit = ns.ROLE_DPS,  label = ns.RoleIconsInline(ns.ROLE_DPS, 12)  .. " " .. L.ROLE_DPS,  w = 64 },
     }
     local rx = 48
     for idx, opt in ipairs(roleOpts) do
         local b = Theme.Chip(side, opt.label, opt.w, 20, function()
             UI.filterRole = opt.bit
-            UI:UpdateFilterButtons()
-            UI:RenderGuildList()
-            Theme.FadeIn(UI.sideContent, 0.15)
+            OnFilterChanged()
         end)
         b:SetPoint("TOPLEFT", rx, -46)
         b.bit = opt.bit
@@ -1128,17 +1299,15 @@ function UI:CreateDisposSide(parent)
     self.catFilterBtns = {}
     local catOpts = {
         { bit = 0, label = L.ALL, w = 44 },
-        { bit = ns.CAT_EXP,      label = L.EXP,      w = 60 },
-        { bit = ns.CAT_DUNGEONS, label = L.DUNGEONS, w = 74 },
-        { bit = ns.CAT_RAIDS,    label = L.RAIDS,    w = 60 },
+        { bit = ns.CAT_EXP,      label = L.EXP,      w = 66 },
+        { bit = ns.CAT_DUNGEONS, label = L.DUNGEONS, w = 72 },
+        { bit = ns.CAT_RAIDS,    label = L.RAIDS,    w = 54 },
     }
     local cx = 48
     for idx, opt in ipairs(catOpts) do
         local b = Theme.Chip(side, opt.label, opt.w, 20, function()
             UI.filterCat = opt.bit
-            UI:UpdateFilterButtons()
-            UI:RenderGuildList()
-            Theme.FadeIn(UI.sideContent, 0.15)
+            OnFilterChanged()
         end)
         b:SetPoint("TOPLEFT", cx, -70)
         b.bit = opt.bit
@@ -1146,21 +1315,61 @@ function UI:CreateDisposSide(parent)
         cx = cx + opt.w + 4
     end
 
+    -- Row 3: Level bracket filter + full-group target size (5p / 10p / 20p), aligned to x=296
+    local lvlLbl = Theme.Font(side, "GameFontHighlightSmall", C.TEXT_MUTED)
+    lvlLbl:SetPoint("TOPLEFT", 8, -98)
+    lvlLbl:SetText(L.FILTER_LEVEL)
+
+    self.levelFilterBtns = {}
+    local lvlOpts = {
+        { key = "all",  label = L.LEVEL_ALL,  w = 34 },
+        { key = "near", label = L.LEVEL_NEAR, w = 52 },
+        { key = "60",   label = L.LEVEL_60,   w = 24 },
+    }
+    local lx = 48
+    for idx, opt in ipairs(lvlOpts) do
+        local b = Theme.Chip(side, opt.label, opt.w, 18, function()
+            UI.filterLevel = opt.key
+            OnFilterChanged()
+        end)
+        b:SetPoint("TOPLEFT", lx, -95)
+        b.key = opt.key
+        self.levelFilterBtns[idx] = b
+        lx = lx + opt.w + 2
+    end
+
+    self.goalBtns = {}
+    local gx = 205
+    for idx, sz in ipairs({ 5, 10, 20 }) do
+        local b = Theme.Chip(side, string.format(L.PLAYERS_SHORT, sz), 29, 18, function()
+            UI.groupTarget = sz
+            OnFilterChanged()
+        end)
+        b:SetPoint("TOPLEFT", gx, -95)
+        b.size = sz
+        self.goalBtns[idx] = b
+        gx = gx + 31
+    end
+
+    local goalLbl = Theme.Font(side, "GameFontHighlightSmall", C.TEXT_MUTED)
+    goalLbl:SetPoint("RIGHT", self.goalBtns[1], "LEFT", -4, 0)
+    goalLbl:SetText(L.GROUP_TARGET)
+
     local sep = Theme.Tex(side, "ARTWORK", C.BORDER, 0.7)
     sep:SetHeight(1)
-    sep:SetPoint("TOPLEFT", 6, -96)
-    sep:SetPoint("TOPRIGHT", -6, -96)
+    sep:SetPoint("TOPLEFT", 6, -118)
+    sep:SetPoint("TOPRIGHT", -6, -118)
 
     local sf, content, sb, setScroll, updateThumb = Theme.CreateScrollArea(side, 56)
-    sf:SetPoint("TOPLEFT", 6, -100)
+    sf:SetPoint("TOPLEFT", 6, -122)
     sf:SetPoint("BOTTOMRIGHT", -22, 6)
     content:SetWidth(SIDE_W - 36)
-    sb:SetPoint("TOPRIGHT", side, "TOPRIGHT", -4, -102)
+    sb:SetPoint("TOPRIGHT", side, "TOPRIGHT", -4, -124)
     sb:SetPoint("BOTTOMRIGHT", side, "BOTTOMRIGHT", -4, 8)
     self.sideSf, self.sideContent, self.sideSetScroll, self.sideUpdateThumb = sf, content, setScroll, updateThumb
 
     self.sideEmpty = Theme.Font(side, "GameFontDisableSmall")
-    self.sideEmpty:SetPoint("TOP", side, "TOP", 0, -144)
+    self.sideEmpty:SetPoint("TOP", side, "TOP", 0, -160)
     self.sideEmpty:SetWidth(SIDE_W - 36)
     self.sideEmpty:SetJustifyH("CENTER")
 
@@ -1174,6 +1383,12 @@ function UI:UpdateFilterButtons()
     end
     for _, b in ipairs(self.catFilterBtns or {}) do
         Theme.SetChipActive(b, self.filterCat == b.bit)
+    end
+    for _, b in ipairs(self.levelFilterBtns or {}) do
+        Theme.SetChipActive(b, self.filterLevel == b.key)
+    end
+    for _, b in ipairs(self.goalBtns or {}) do
+        Theme.SetChipActive(b, self.groupTarget == b.size, C.GROUP_OK)
     end
 end
 
@@ -1206,10 +1421,15 @@ function UI:CreateGuildRow()
     row.details:SetJustifyH("LEFT")
     row.details:SetWordWrap(false)
 
-    row.inv = Theme.SmallButton(row, L.INVITE, 56, 20)
+    row.inv = Theme.SmallButton(row, L.INVITE, 60, 20)
     row.inv:SetPoint("TOPRIGHT", -44, -5)
     row.inv:SetScript("OnClick", function() ns.InvitePlayer(row.who) end)
     row.inv:SetAlpha(0.80)
+
+    row.inGroupTag = Theme.Font(row, "GameFontNormalSmall", C.SUCCESS)
+    row.inGroupTag:SetPoint("TOPRIGHT", -46, -8)
+    row.inGroupTag:SetText(L.IN_GROUP_TAG)
+    row.inGroupTag:Hide()
 
     row.msg = Theme.SmallButton(row, L.WHISPER, 38, 20)
     row.msg:SetPoint("LEFT", row.inv, "RIGHT", 2, 0)
@@ -1289,8 +1509,9 @@ function UI:RenderGuildList()
             allDay = allDay + 1
             local roleOk = (self.filterRole == 0) or ns.HasBit(r.roles, self.filterRole)
             local catOk = (self.filterCat == 0) or ns.HasBit(r.cats, self.filterCat)
+            local lvlOk = Theme.MatchesLevelFilter(r.level, self.filterLevel)
             local timeOk = r.startTs < fe and r.endTs > fs
-            if roleOk and catOk and timeOk then
+            if roleOk and catOk and lvlOk and timeOk then
                 filtered[#filtered + 1] = r
                 who[r.author] = bit.bor(who[r.author] or 0, r.roles or 0)
             end
@@ -1321,6 +1542,7 @@ function UI:RenderGuildList()
         return a.author < b.author
     end)
 
+    local inGroupSet = ns.GetCurrentGroupMembersSet()
     local y = 0
     for _, r in ipairs(filtered) do
         local row = Theme.Acquire(self.guildRowPool)
@@ -1328,10 +1550,22 @@ function UI:RenderGuildList()
         row.who = r.author
         row:ClearAllPoints()
         row:SetPoint("TOPLEFT", self.sideContent, "TOPLEFT", 0, -y)
-        row.name:SetText(ns.FormatPlayerName(r.author, r.class, r.level))
+        local online = ns:IsPlayerOnline(r.author)
+        local dot = ""
+        if online == true then
+            dot = Theme.Color("ONLINE", "• ")
+        elseif online == false then
+            dot = Theme.Color("OFFLINE", "• ")
+        end
+        row.name:SetText(dot .. ns.FormatPlayerName(r.author, r.class, r.level))
         local roleIcons = (r.roles or 0) > 0 and (ns.RoleIconsInline(r.roles, 13) .. "  ") or ""
         row.timeAndRoles:SetText(roleIcons .. Theme.HM(r.startTs) .. " - " .. Theme.HM(r.endTs))
         row.details:SetText(ns.Instances:FormatSlotSummary(r.cats, r.instances, r.customText, false))
+        local grouped = inGroupSet[r.author] == true
+        row.inGroupTag:SetShown(grouped)
+        row.inv:SetShown(not grouped)
+        row.inv:SetEnabled(online ~= false)
+        row:SetAlpha(online == false and 0.62 or 1)
         y = y + 56
     end
 
@@ -1372,10 +1606,16 @@ function UI:Refresh()
     if not self.weekStart or self.weekStart < minWeek then self.weekStart = minWeek end
     self.days = self.days or {}
     for i = 1, 7 do self.days[i] = Theme.AddDays(self.weekStart, i - 1) end
-    if not self.selectedDay or self.selectedDay < today then self.selectedDay = today end
+    if not self.selectedDay or self.selectedDay < self.days[1] or self.selectedDay > self.days[7] then
+        self.selectedDay = (today >= self.days[1] and today <= self.days[7]) and today or self.days[1]
+    end
     local ft = self.filterTime
     if ft and (ft.e <= self.selectedDay or ft.s >= Theme.AddDays(self.selectedDay, 1)) then
         self.filterTime = nil
+    end
+
+    if self.demoBanner then
+        self.demoBanner:SetShown(ns.Demo ~= nil and ns.Demo:IsActive())
     end
 
     self.weekLabel:SetText(Theme.WeekRange(self.days[1], self.days[7]))
@@ -1400,6 +1640,7 @@ function UI:Refresh()
     self:UpdateSettingsButton()
     local blocked = (ns:GuildKey() == nil) and L.NOT_IN_GUILD or nil
     self.newEventBtn:SetEnabled(not blocked)
+    if self.newSlotBtn then self.newSlotBtn:SetEnabled(not blocked) end
 
     if self.activeTab == 2 and ns.EventsUI and ns.EventsUI.Refresh then
         ns.EventsUI:Refresh(now, today, blocked)
@@ -1421,23 +1662,26 @@ end
 ---------------------------------------------------------------------------
 -- Slot Editor (time steppers + roles + activities + instance picker + custom text)
 ---------------------------------------------------------------------------
-local ED_FULL_H, ED_SHORT_H = 548, 304
+local ED_FULL_H, ED_SHORT_H = 576, 304
 
 function UI:CreateEditor()
     local ed = Theme.CreateDialog("ScheduleWoWSlotEditor", f, L.YOUR_SLOT, 404, ED_FULL_H)
-    -- Pinned by its top edge beside the grid: height changes never move it, the grid stays visible.
+    -- Offset cleanly below the main window's Close button so the two red X buttons never collide.
     ed:ClearAllPoints()
-    ed:SetPoint("TOPRIGHT", f, "TOPRIGHT", -8, -26)
+    ed:SetPoint("TOPRIGHT", f, "TOPRIGHT", -16, -42)
     ed.selectedInstances = {}
+    ed.instTab = "dungeon"
+    ed.instFilterText = ""
+    ed.instMyLevelOnly = false
 
     ed.when = Theme.Font(ed, "GameFontNormal", C.GOLD)
     ed.when:SetPoint("TOP", ed, "TOP", 0, -32)
 
-    -- Time steppers
+    -- Time steppers (balanced widths)
     local startLbl = Theme.Font(ed, "GameFontNormalSmall", C.TEXT_MUTED)
     startLbl:SetPoint("TOPLEFT", 18, -58)
     startLbl:SetText(L.EVENT_START)
-    ed.startStep = Theme.Stepper(ed, 70, function()
+    ed.startStep = Theme.Stepper(ed, 78, function()
         -- never stretch the slot beyond MAX_LEN by moving the start earlier
         if ed.startMin >= 15 and ed.endMin - (ed.startMin - 15) <= ns.MAX_LEN / 60 then
             ed.startMin = ed.startMin - 15
@@ -1453,9 +1697,9 @@ function UI:CreateEditor()
     ed.startStep:SetPoint("LEFT", startLbl, "RIGHT", 6, 0)
 
     local endLbl = Theme.Font(ed, "GameFontNormalSmall", C.TEXT_MUTED)
-    endLbl:SetPoint("LEFT", ed.startStep, "RIGHT", 16, 0)
+    endLbl:SetPoint("LEFT", ed.startStep, "RIGHT", 14, 0)
     endLbl:SetText(L.EVENT_END)
-    ed.endStep = Theme.Stepper(ed, 90, function()
+    ed.endStep = Theme.Stepper(ed, 92, function()
         if ed.endMin - 15 > ed.startMin then ed.endMin = ed.endMin - 15 end
         UI:RefreshEditorTimes()
     end, function()
@@ -1499,18 +1743,54 @@ function UI:CreateEditor()
         ed.catChecks[k] = cb
     end
 
-    -- Instance multi-selector
+    -- Instance multi-selector with Dungeons/Raids sub-tabs, live search, and "My level" toggle
     local instInset = Theme.CreateInset(ed)
     instInset:SetPoint("TOPLEFT", 16, -190)
     instInset:SetPoint("TOPRIGHT", -16, -190)
-    instInset:SetHeight(240)
+    instInset:SetHeight(268)
     ed.instInset = instInset
 
+    ed.instTabDung = Theme.Chip(instInset, L.DUNGEONS, 174, 20, function()
+        ed.instTab = "dungeon"
+        UI:RebuildInstancePicker()
+    end)
+    ed.instTabDung:SetPoint("TOPLEFT", 8, -7)
+
+    ed.instTabRaid = Theme.Chip(instInset, L.RAIDS, 174, 20, function()
+        ed.instTab = "raid"
+        UI:RebuildInstancePicker()
+    end)
+    ed.instTabRaid:SetPoint("LEFT", ed.instTabDung, "RIGHT", 6, 0)
+
+    local searchBox = CreateFrame("EditBox", nil, instInset, "InputBoxTemplate")
+    searchBox:SetSize(246, 20)
+    searchBox:SetPoint("TOPLEFT", 14, -32)
+    searchBox:SetAutoFocus(false)
+    searchBox:SetMaxLetters(32)
+    searchBox:SetScript("OnEscapePressed", function(sb) sb:ClearFocus() end)
+    searchBox:SetScript("OnEnterPressed", function(sb) sb:ClearFocus() end)
+    local searchPh = Theme.Font(searchBox, "GameFontDisableSmall", C.TEXT_MUTED)
+    searchPh:SetPoint("LEFT", 4, 0)
+    searchPh:SetText(L.SEARCH_HINT)
+    searchBox:SetScript("OnTextChanged", function(sb)
+        local txt = sb:GetText() or ""
+        searchPh:SetShown(txt == "")
+        ed.instFilterText = txt:lower()
+        UI:RebuildInstancePicker()
+    end)
+    ed.instSearch = searchBox
+
+    ed.instLevelBtn = Theme.Chip(instInset, L.MY_LEVEL_ONLY, 90, 20, function()
+        ed.instMyLevelOnly = not ed.instMyLevelOnly
+        UI:RebuildInstancePicker()
+    end)
+    ed.instLevelBtn:SetPoint("LEFT", searchBox, "RIGHT", 8, 0)
+
     local isf, icontent, isb, isetScroll, iupdateThumb = Theme.CreateScrollArea(instInset, 26)
-    isf:SetPoint("TOPLEFT", 6, -6)
+    isf:SetPoint("TOPLEFT", 6, -58)
     isf:SetPoint("BOTTOMRIGHT", -22, 6)
     icontent:SetWidth(338)
-    isb:SetPoint("TOPRIGHT", instInset, "TOPRIGHT", -4, -6)
+    isb:SetPoint("TOPRIGHT", instInset, "TOPRIGHT", -4, -58)
     isb:SetPoint("BOTTOMRIGHT", instInset, "BOTTOMRIGHT", -4, 6)
     ed.instSf, ed.instContent, ed.instSetScroll, ed.instUpdateThumb = isf, icontent, isetScroll, iupdateThumb
 
@@ -1532,10 +1812,10 @@ function UI:CreateEditor()
         return cb
     end)
 
-    -- Custom "Other" free text
+    -- Custom note
     ed.otherLabel = Theme.Font(ed, "GameFontNormalSmall", C.TEXT_MUTED)
     ed.otherLabel:SetPoint("TOPLEFT", instInset, "BOTTOMLEFT", 2, -10)
-    ed.otherLabel:SetText(L.OTHER .. " (" .. L.OTHER_HINT .. ") :")
+    ed.otherLabel:SetText(L.OTHER_LABEL)
 
     local otherBox = CreateFrame("EditBox", nil, ed, "InputBoxTemplate")
     otherBox:SetSize(360, 24)
@@ -1543,18 +1823,18 @@ function UI:CreateEditor()
     otherBox:SetAutoFocus(false)
     otherBox:SetMaxLetters(ns.MAX_CUSTOM_TEXT)
     otherBox:SetScript("OnEscapePressed", function(selfBox) selfBox:ClearFocus() end)
-    otherBox:SetScript("OnEnterPressed", function(selfBox) selfBox:ClearFocus() end)
+    otherBox:SetScript("OnEnterPressed", function(selfBox)
+        selfBox:ClearFocus()
+        UI:SubmitEditor()
+    end)
     ed.otherBox = otherBox
 
-    -- Actions
-    ed.delBtn = CreateFrame("Button", nil, ed, "UIPanelButtonTemplate")
-    ed.delBtn:SetSize(96, 24)
-    ed.delBtn:SetPoint("BOTTOMLEFT", 18, 16)
-    ed.delBtn:SetText(L.DELETE)
-    ed.delBtn:SetScript("OnClick", function()
+    -- Actions: distinct visual hierarchy (Danger Delete, Secondary Cancel, Primary Save)
+    ed.delBtn = Theme.DangerButton(ed, L.DELETE, 96, 24, function()
         if ed.recId then UI:DeleteSlotWithUndo(ed.recId) end
         ed:Hide()
     end)
+    ed.delBtn:SetPoint("BOTTOMLEFT", 18, 16)
 
     ed.saveBtn = CreateFrame("Button", nil, ed, "UIPanelButtonTemplate")
     ed.saveBtn:SetSize(96, 24)
@@ -1562,11 +1842,8 @@ function UI:CreateEditor()
     ed.saveBtn:SetText(L.SAVE)
     ed.saveBtn:SetScript("OnClick", function() UI:SubmitEditor() end)
 
-    ed.cancelBtn = CreateFrame("Button", nil, ed, "UIPanelButtonTemplate")
-    ed.cancelBtn:SetSize(84, 24)
+    ed.cancelBtn = Theme.SecondaryButton(ed, L.CANCEL, 84, 24, function() ed:Hide() end)
     ed.cancelBtn:SetPoint("RIGHT", ed.saveBtn, "LEFT", -6, 0)
-    ed.cancelBtn:SetText(L.CANCEL)
-    ed.cancelBtn:SetScript("OnClick", function() ed:Hide() end)
 
     self.editor = ed
 end
@@ -1654,10 +1931,12 @@ function UI:SubmitEditor()
     if res then
         ed:Hide()
         self:Notify(L.SLOT_SAVED, "success")
+    else
+        Theme.DialogError(ed, L.SLOT_SAVE_FAILED)
     end
 end
 
-function UI:RebuildInstancePicker()
+function UI:RebuildInstancePicker(keepScroll)
     local ed = self.editor
     if not ed then return end
 
@@ -1680,47 +1959,73 @@ function UI:RebuildInstancePicker()
     ed.otherLabel:SetPoint("TOPLEFT", ed.instInset, "BOTTOMLEFT", 2, -10)
     ed:SetHeight(ED_FULL_H)
 
-    local y = 4
-    local function CountSelectedOfType(kind)
+    -- Pick active sub-tab automatically when only one category is checked.
+    if showDungeons and not showRaids then
+        ed.instTab = "dungeon"
+    elseif showRaids and not showDungeons then
+        ed.instTab = "raid"
+    elseif ed.instTab ~= "dungeon" and ed.instTab ~= "raid" then
+        ed.instTab = "dungeon"
+    end
+
+    ed.instTabDung:SetEnabled(showDungeons)
+    ed.instTabRaid:SetEnabled(showRaids)
+    Theme.SetChipActive(ed.instTabDung, ed.instTab == "dungeon")
+    Theme.SetChipActive(ed.instTabRaid, ed.instTab == "raid")
+    Theme.SetChipActive(ed.instLevelBtn, ed.instMyLevelOnly)
+
+    local kind = ed.instTab
+    local query = ed.instFilterText or ""
+    local myLevel = (UnitLevel and tonumber(UnitLevel("player"))) or 60
+    local prevScroll = keepScroll and (ed.instSf:GetVerticalScroll() or 0) or 0
+
+    local function CountSelectedOfType(k)
         local n = 0
         for id, on in pairs(ed.selectedInstances) do
             if on then
                 local inst = ns.Instances:Get(id)
-                if inst and inst.type == kind then n = n + 1 end
+                if inst and inst.type == k then n = n + 1 end
             end
         end
         return n
     end
 
-    local function AddSection(kind, titleText)
-        local hdr = Theme.Acquire(ed.instHeaderPool)
-        hdr:ClearAllPoints()
-        hdr:SetPoint("TOPLEFT", ed.instContent, "TOPLEFT", 4, -y)
-        hdr:SetText(titleText)
-        hdr:SetTextColor(C.GOLD[1], C.GOLD[2], C.GOLD[3])
-        y = y + 18
+    local dCnt, rCnt = CountSelectedOfType("dungeon"), CountSelectedOfType("raid")
+    ed.instTabDung.txt:SetText(dCnt > 0 and (L.DUNGEONS .. " (" .. dCnt .. ")") or L.DUNGEONS)
+    ed.instTabRaid.txt:SetText(rCnt > 0 and (L.RAIDS .. " (" .. rCnt .. ")") or L.RAIDS)
 
-        -- "Any / All": checked when no specific instance of this type is selected
-        local anyCb = Theme.Acquire(ed.instCheckPool)
-        anyCb:ClearAllPoints()
-        anyCb:SetPoint("TOPLEFT", ed.instContent, "TOPLEFT", 2, -y)
-        anyCb.lbl:SetText(Theme.Color("ANY", L.ANY_INSTANCE))
-        anyCb:SetChecked(CountSelectedOfType(kind) == 0)
-        anyCb:SetScript("OnClick", function(selfCb)
-            if selfCb:GetChecked() then
-                for id in pairs(ed.selectedInstances) do
-                    local inst = ns.Instances:Get(id)
-                    if inst and inst.type == kind then ed.selectedInstances[id] = nil end
-                end
-                UI:RebuildInstancePicker()
-            else
-                selfCb:SetChecked(true) -- stays checked until a specific instance is picked
+    local y = 4
+    -- "Any / All": checked when no specific instance of this type is selected
+    local anyCb = Theme.Acquire(ed.instCheckPool)
+    anyCb:ClearAllPoints()
+    anyCb:SetPoint("TOPLEFT", ed.instContent, "TOPLEFT", 2, -y)
+    anyCb.lbl:SetText(Theme.Color("ANY", L.ANY_INSTANCE))
+    anyCb:SetChecked(CountSelectedOfType(kind) == 0)
+    anyCb:SetScript("OnClick", function(selfCb)
+        if selfCb:GetChecked() then
+            for id in pairs(ed.selectedInstances) do
+                local inst = ns.Instances:Get(id)
+                if inst and inst.type == kind then ed.selectedInstances[id] = nil end
             end
-        end)
-        y = y + 22
+            UI:RebuildInstancePicker(true)
+        else
+            selfCb:SetChecked(true) -- stays checked until a specific instance is picked
+        end
+    end)
+    y = y + 22
 
-        local upcomingShown = false
-        for _, inst in ipairs(ns.Instances:GetByType(kind)) do
+    local upcomingShown = false
+    for _, inst in ipairs(ns.Instances:GetByType(kind)) do
+        local name = ns.Instances:GetName(inst.id)
+        local short = ns.Instances:GetShortName(inst.id)
+        local matchSearch = (query == "")
+            or name:lower():find(query, 1, true)
+            or short:lower():find(query, 1, true)
+        local matchLevel = (not ed.instMyLevelOnly)
+            or (ed.selectedInstances[inst.id] == true)
+            or (kind == "dungeon" and myLevel >= inst.minLevel - 4 and myLevel <= inst.maxLevel + 4)
+            or (kind == "raid" and myLevel >= 55)
+        if matchSearch and matchLevel then
             if kind == "raid" and inst.upcoming and not upcomingShown then
                 upcomingShown = true
                 y = y + 4
@@ -1735,7 +2040,6 @@ function UI:RebuildInstancePicker()
             local cb = Theme.Acquire(ed.instCheckPool)
             cb:ClearAllPoints()
             cb:SetPoint("TOPLEFT", ed.instContent, "TOPLEFT", 2, -y)
-            local name = ns.Instances:GetName(inst.id)
             local meta = kind == "dungeon"
                 and string.format(" (%s)", ns.Instances:GetLevelText(inst))
                 or string.format(" (%s)", string.format(L.PLAYERS_SHORT, inst.size))
@@ -1749,17 +2053,16 @@ function UI:RebuildInstancePicker()
                     ed.selectedInstances[inst.id] = nil
                 end
                 anyCb:SetChecked(CountSelectedOfType(kind) == 0)
+                local dc, rc = CountSelectedOfType("dungeon"), CountSelectedOfType("raid")
+                ed.instTabDung.txt:SetText(dc > 0 and (L.DUNGEONS .. " (" .. dc .. ")") or L.DUNGEONS)
+                ed.instTabRaid.txt:SetText(rc > 0 and (L.RAIDS .. " (" .. rc .. ")") or L.RAIDS)
             end)
             y = y + 22
         end
-        y = y + 6
     end
 
-    if showDungeons then AddSection("dungeon", L.DUNGEONS) end
-    if showRaids then AddSection("raid", L.RAIDS) end
-
-    ed.instContent:SetHeight(math.max(10, y))
-    ed.instSetScroll(0)
+    ed.instContent:SetHeight(math.max(10, y + 4))
+    ed.instSetScroll(prevScroll)
     ed.instUpdateThumb()
 end
 
@@ -1808,6 +2111,19 @@ function UI:OpenEditor(rec, draftStart, draftEnd)
     end
     ed.otherBox:SetText(customText)
     ed.otherBox:ClearFocus()
+    ed.instFilterText = ""
+    if ed.instSearch then
+        ed.instSearch:SetText("")
+        ed.instSearch:ClearFocus()
+    end
+    -- Open directly on Raids if only raids are checked (or a raid instance is already picked)
+    local hasRaidPick = false
+    for id in pairs(ed.selectedInstances) do
+        local inst = ns.Instances:Get(id)
+        if inst and inst.type == "raid" then hasRaidPick = true break end
+    end
+    ed.instTab = (hasRaidPick or (not ns.HasBit(cats, ns.CAT_DUNGEONS) and ns.HasBit(cats, ns.CAT_RAIDS)))
+        and "raid" or "dungeon"
     self:RebuildInstancePicker()
     ed:Show()
     self:RefreshEditorTimes()

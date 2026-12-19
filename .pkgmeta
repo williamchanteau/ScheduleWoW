@@ -4,6 +4,9 @@ ignore:
   - tests
   - docs
   - tools
+  - dist
+  - notes
+  - HANDOFF.md
   - README.md
   - CHANGELOG.md
   - SECURITY.md

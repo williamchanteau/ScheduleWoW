@@ -22,12 +22,28 @@ def main() -> int:
         return 1
     version = match.group(1)
 
-    files = [toc.name, "LICENSE"]
-    files += sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "Media").glob("*") if p.is_file())
+    core = ROOT / "Core.lua"
+    core_match = re.search(r'^ns\.VERSION\s*=\s*"([^"]+)"', core.read_text(encoding="utf-8"), re.M)
+    if not core_match or core_match.group(1) != version:
+        found = core_match.group(1) if core_match else "missing"
+        print(f"Version mismatch: .toc has {version}, Core.lua has {found}", file=sys.stderr)
+        return 1
+
+    junk_names = {".DS_Store", "Thumbs.db", "desktop.ini"}
+    raw_files = [toc.name, "LICENSE"]
+    if (ROOT / "Bindings.xml").is_file():
+        raw_files.append("Bindings.xml")
+    raw_files += sorted(
+        p.relative_to(ROOT).as_posix()
+        for p in (ROOT / "Media").rglob("*")
+        if p.is_file() and not p.name.startswith(".") and p.name not in junk_names
+    )
     for line in text.splitlines():
         line = line.strip()
         if line and not line.startswith("#"):
-            files.append(line.replace("\\", "/"))
+            raw_files.append(line.replace("\\", "/"))
+
+    files = list(dict.fromkeys(raw_files))
 
     missing = [f for f in files if not (ROOT / f).is_file()]
     if missing:

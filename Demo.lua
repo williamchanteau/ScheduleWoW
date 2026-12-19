@@ -74,16 +74,18 @@ local function BuildStore()
     local myClass, myLevel = ns.GetPlayerMeta()
     local me = ns.me or "Me"
 
-    local store = { slots = {}, events = {}, rsvps = {} }
+    local store = { slots = {}, events = {}, rsvps = {}, online = {} }
     local rev = now - 100000
     local function NextRev()
         rev = rev + 1
         return rev
     end
 
+    local OFFLINE_DEMO = { Isolde = true, Kaela = true, Maelis = true }
     local players = {}
     for i, p in ipairs(PLAYERS) do
         players[i] = { name = p[1], class = p[2] == "HYBRID" and hybrid or p[2], level = p[3], roles = p[4] }
+        store.online[p[1]] = not OFFLINE_DEMO[p[1]]
     end
 
     local function AddSlot(p, day, startMin, endMin, cats, instances, customText)
@@ -234,11 +236,16 @@ function Demo:Start()
     savedPrefs = ns.db and { lastRoles = ns.db.lastRoles, lastCats = ns.db.lastCats }
     ns.demoStore = BuildStore()
     ns.Print(L.DEMO_ON)
-    ns:Refresh()
     -- Open the planner so the sample guild is visible right away.
     if ns.UI and ns.UI.Create and ns.UI.Toggle then
         ns.UI:Create()
-        if ns.UI.frame and not ns.UI.frame:IsShown() then ns.UI:Toggle() end
+        if ns.UI.frame and not ns.UI.frame:IsShown() then
+            ns.UI:Toggle()
+        elseif ns.UI.Refresh then
+            ns.UI:Refresh()
+        end
+    else
+        ns:Refresh()
     end
 end
 
@@ -251,7 +258,11 @@ function Demo:Stop()
     end
     savedPrefs = nil
     ns.Print(L.DEMO_OFF)
-    ns:Refresh()
+    if ns.UI and ns.UI.frame and ns.UI.frame:IsShown() and ns.UI.Refresh then
+        ns.UI:Refresh()
+    else
+        ns:Refresh()
+    end
     if ns.Comm then ns.Comm:Hello(true) end
 end
 

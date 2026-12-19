@@ -1,7 +1,7 @@
--- ScheduleWoW v0.3: Tab 2 — Guild Events weekly grid (shared Theme week grid + light guild
--- availability heatmap to pick a good time), event cards (status icon, role counts, fill bar,
--- right-click quick check-in), Create/Edit Event modal (inline validation, delete confirmation),
--- Event Detail panel (check-in, role-grouped roster with Flex, Invite All Present).
+-- ScheduleWoW v0.7: Tab 2 — Guild Events weekly grid (compact abbreviations on overlapping
+-- cards, ended-event dimming), overview linked-hover & day filter, Event Detail panel (high-contrast
+-- artwork header, online/in-group roster indicators, 1-click /g announce & Discord export,
+-- safe Invite All), and Create/Edit Event modal (searchable dungeons, live duration readout).
 local _, ns = ...
 local L = ns.L
 local Theme = ns.Theme
@@ -37,12 +37,21 @@ end
 
 -- Group size of the event (largest of its instances), nil for a custom event.
 local function EventSize(ev)
-    local size
-    for _, id in ipairs(ns.GetEventInstances(ev)) do
-        local inst = ns.Instances:Get(id)
-        if inst and (not size or inst.size > size) then size = inst.size end
+    return ns.GetEventMaxSize(ev)
+end
+
+local function ApplyShadow(fs)
+    if fs and fs.SetShadowColor then
+        fs:SetShadowColor(0, 0, 0, 0.9)
+        fs:SetShadowOffset(1, -1)
     end
-    return size
+end
+
+local function FormatDuration(mins)
+    mins = math.max(0, math.floor((mins or 0) + 0.5))
+    local h, m = math.floor(mins / 60), mins % 60
+    if m == 0 then return string.format("%dh", h) end
+    return string.format("%dh%02d", h, m)
 end
 
 ---------------------------------------------------------------------------
@@ -189,7 +198,7 @@ function EventsUI:CreateEventCard()
         GameTooltip:AddLine(" ")
         GameTooltip:AddLine(string.format(L.ROSTER_COUNTS, #roster.yes, #roster.maybe, #roster.no), 0.9, 0.95, 1)
         GameTooltip:AddLine(Theme.RoleCountsIcons(roster.roleCounts, 12), 1, 0.82, 0)
-        GameTooltip:AddLine(L.MY_CHECKIN .. ": " .. StatusText(myStatus), 1, 1, 1)
+        GameTooltip:AddLine(string.format(L.MY_CHECKIN_FMT, StatusText(myStatus)), 1, 1, 1)
         GameTooltip:AddLine(L.TOOLTIP_EVENT, 0.6, 0.65, 0.72, true)
         GameTooltip:Show()
     end)
@@ -226,6 +235,9 @@ function EventsUI:OpenQuickMenu(card)
             func = function() EventsUI:QuickCheckin(ev.id, st) end,
         }
     end
+    items[#items + 1] = { divider = true }
+    items[#items + 1] = { text = L.ANNOUNCE_GUILD, func = function() ns.AnnounceEventInGuild(ev.id) end }
+    items[#items + 1] = { text = L.COPY_DISCORD, func = function() EventsUI:OpenDiscordExport(ev) end }
     if ev.author == ns.me then
         items[#items + 1] = { divider = true }
         items[#items + 1] = { text = L.EDIT, func = function() EventsUI:OpenEditModal(ev) end }
@@ -285,6 +297,16 @@ function EventsUI:CreateSidePanel(parent)
     ovHint:SetJustifyH("LEFT")
     ovHint:SetText(L.EVENT_SELECT_HINT)
 
+    self.dayFilterChip = Theme.Chip(ov, "", 118, 18, function()
+        EventsUI.filterDay = nil
+        EventsUI:RenderOverviewList()
+        Theme.FadeIn(EventsUI.ovContent, 0.14)
+    end)
+    self.dayFilterChip:SetPoint("TOPRIGHT", -8, -28)
+    self.dayFilterChip.tooltip = L.DAY_FILTER_TIP
+    Theme.SetChipActive(self.dayFilterChip, true, C.BORDER_GOLD)
+    self.dayFilterChip:Hide()
+
     local ovSf, ovContent, ovSb, ovSetScroll, ovUpdateThumb = Theme.CreateScrollArea(ov, 56)
     ovSf:SetPoint("TOPLEFT", 6, -54)
     ovSf:SetPoint("BOTTOMRIGHT", -22, 6)
@@ -325,8 +347,8 @@ function EventsUI:CreateSidePanel(parent)
     shade:SetColorTexture(1, 1, 1, 1)
     local dark = C.BG_CARD
     local graded = CreateColor and shade.SetGradient and pcall(shade.SetGradient, shade, "HORIZONTAL",
-        CreateColor(dark[1] * 0.5, dark[2] * 0.5, dark[3] * 0.5, 0.92), CreateColor(dark[1] * 0.5, dark[2] * 0.5, dark[3] * 0.5, 0.35))
-    if not graded then shade:SetColorTexture(dark[1] * 0.5, dark[2] * 0.5, dark[3] * 0.5, 0.70) end
+        CreateColor(dark[1] * 0.45, dark[2] * 0.45, dark[3] * 0.45, 0.95), CreateColor(dark[1] * 0.45, dark[2] * 0.45, dark[3] * 0.45, 0.58))
+    if not graded then shade:SetColorTexture(dark[1] * 0.45, dark[2] * 0.45, dark[3] * 0.45, 0.78) end
     shade:Hide()
     self.detArt, self.detArtShade = art, shade
     hdr:SetScript("OnSizeChanged", function() EventsUI:LayoutHeaderArt() end)
@@ -340,8 +362,9 @@ function EventsUI:CreateSidePanel(parent)
     self.detTitle:SetWidth(SIDE_W - 60)
     self.detTitle:SetJustifyH("LEFT")
     self.detTitle:SetWordWrap(false)
+    ApplyShadow(self.detTitle)
 
-    -- Several instances can make the title too long: hovering it shows the full list.
+    -- Hovering the title always reveals the full untruncated title (single or multi-instance).
     local titleHover = CreateFrame("Frame", nil, hdr)
     titleHover:SetAllPoints(self.detTitle)
     titleHover:EnableMouse(true)
@@ -358,33 +381,47 @@ function EventsUI:CreateSidePanel(parent)
     self.detWhen:SetPoint("TOPLEFT", 8, -30)
     self.detWhen:SetWidth(SIDE_W - 36)
     self.detWhen:SetJustifyH("LEFT")
+    ApplyShadow(self.detWhen)
 
-    self.detAuthor = Theme.Font(hdr, "GameFontDisableSmall", C.TEXT_MUTED)
+    self.detAuthor = Theme.Font(hdr, "GameFontHighlightSmall", { 0.84, 0.86, 0.90 })
     self.detAuthor:SetPoint("TOPLEFT", self.detWhen, "BOTTOMLEFT", 0, -2)
     self.detAuthor:SetWidth(SIDE_W - 36)
     self.detAuthor:SetJustifyH("LEFT")
     self.detAuthor:SetWordWrap(false)
+    ApplyShadow(self.detAuthor)
 
-    self.detNote = Theme.Font(hdr, "GameFontHighlightSmall", { 0.90, 0.84, 0.66 })
+    self.detNote = Theme.Font(hdr, "GameFontHighlightSmall", { 0.94, 0.88, 0.70 })
     self.detNote:SetPoint("TOPLEFT", self.detAuthor, "BOTTOMLEFT", 0, -4)
     self.detNote:SetWidth(SIDE_W - 36)
     self.detNote:SetJustifyH("LEFT")
     self.detNote:SetMaxLines(2)
+    ApplyShadow(self.detNote)
+
+    local noteHover = CreateFrame("Frame", nil, hdr)
+    noteHover:SetAllPoints(self.detNote)
+    noteHover:EnableMouse(true)
+    noteHover:SetScript("OnEnter", function(selfH)
+        if not EventsUI.detNoteFull or EventsUI.detNoteFull == "" then return end
+        GameTooltip:SetOwner(selfH, "ANCHOR_NONE")
+        GameTooltip:SetPoint("TOPLEFT", selfH, "BOTTOMLEFT", -4, -2)
+        GameTooltip:AddLine(EventsUI.detNoteFull, 0.94, 0.88, 0.70, true)
+        GameTooltip:Show()
+    end)
+    noteHover:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
     self.detEditBtn = Theme.SmallButton(hdr, L.EDIT, 68, 20)
-    self.detEditBtn:SetPoint("BOTTOMRIGHT", -90, 6)
+    self.detEditBtn:SetPoint("BOTTOMRIGHT", -96, 6)
     self.detEditBtn:SetScript("OnClick", function()
         local events = ns:Events()
         local ev = events and events[EventsUI.selectedEventId]
         if ev then EventsUI:OpenEditModal(ev) end
     end)
 
-    self.detDelBtn = Theme.SmallButton(hdr, L.DELETE, 80, 20)
-    self.detDelBtn:SetPoint("BOTTOMRIGHT", -6, 6)
-    self.detDelBtn:SetScript("OnClick", function()
+    self.detDelBtn = Theme.DangerButton(hdr, L.DELETE, 86, 20, function()
         local events = ns:Events()
         EventsUI:ConfirmDelete(events and events[EventsUI.selectedEventId])
     end)
+    self.detDelBtn:SetPoint("BOTTOMRIGHT", -6, 6)
 
     -- My Check-in Card
     local chk = CreateFrame("Frame", nil, det)
@@ -406,7 +443,7 @@ function EventsUI:CreateSidePanel(parent)
     for k, roleInfo in ipairs(ns.ROLES) do
         local cb = Theme.CreateRoleCheckbox(chk, roleInfo)
         cb:SetPoint("TOPLEFT", 6 + (k - 1) * 94, -26)
-        cb:SetScript("OnClick", function() EventsUI:OnCheckinRoleToggled() end)
+        cb:SetScript("OnClick", function(selfCb) EventsUI:OnCheckinRoleToggled(selfCb) end)
         self.rsvpRoleChecks[k] = cb
     end
 
@@ -435,11 +472,25 @@ function EventsUI:CreateSidePanel(parent)
         end
     end)
 
+    -- 1-click guild chat announcement & Discord copy bar
+    local halfW = math.floor((SIDE_W - 24) / 2)
+    self.announceBtn = Theme.Chip(det, L.ANNOUNCE_GUILD, halfW, 20, function()
+        if EventsUI.selectedEventId then ns.AnnounceEventInGuild(EventsUI.selectedEventId) end
+    end)
+    self.announceBtn:SetPoint("TOPLEFT", self.inviteAllBtn, "BOTTOMLEFT", 0, -4)
+
+    self.discordBtn = Theme.Chip(det, L.COPY_DISCORD, halfW, 20, function()
+        local events = ns:Events()
+        local ev = events and events[EventsUI.selectedEventId]
+        if ev then EventsUI:OpenDiscordExport(ev) end
+    end)
+    self.discordBtn:SetPoint("TOPRIGHT", self.inviteAllBtn, "BOTTOMRIGHT", 0, -4)
+
     local rsf, rcontent, rsb, rsetScroll, rupdateThumb = Theme.CreateScrollArea(det, 36)
-    rsf:SetPoint("TOPLEFT", self.inviteAllBtn, "BOTTOMLEFT", 0, -6)
+    rsf:SetPoint("TOPLEFT", self.announceBtn, "BOTTOMLEFT", 0, -6)
     rsf:SetPoint("BOTTOMRIGHT", -22, 6)
     rcontent:SetWidth(SIDE_W - 36)
-    rsb:SetPoint("TOPRIGHT", self.inviteAllBtn, "BOTTOMRIGHT", 2, -8)
+    rsb:SetPoint("TOPRIGHT", self.discordBtn, "BOTTOMRIGHT", 2, -8)
     rsb:SetPoint("BOTTOMRIGHT", det, "BOTTOMRIGHT", -4, 8)
     self.rosterSf, self.rosterContent, self.rosterSetScroll, self.rosterUpdateThumb = rsf, rcontent, rsetScroll, rupdateThumb
 
@@ -524,9 +575,83 @@ function EventsUI:CreateOverviewRow()
             EventsUI:SelectEvent(selfRow.ev.id)
         end
     end)
-    row:SetScript("OnEnter", function(selfRow) Theme.HoverIn(selfRow.hl) end)
-    row:SetScript("OnLeave", function(selfRow) Theme.HoverOut(selfRow.hl) end)
+    row:SetScript("OnEnter", function(selfRow)
+        Theme.HoverIn(selfRow.hl)
+        local ev = selfRow.ev
+        if not ev then return end
+        local di = EventsUI.ui:DayIndexOf(ev.startTs)
+        if di then EventsUI.grid:ShowGhost(di, EventsUI.ui.days[di], ev.startTs, ev.endTs, false) end
+        local roster = EventsUI:Roster(ev.id)
+        local myStatus = roster.myRsvp and roster.myRsvp.status or "none"
+        local size = EventSize(ev)
+        GameTooltip:SetOwner(selfRow, "ANCHOR_LEFT")
+        local titleLine = ns.GetEventTitle(ev)
+        if size then titleLine = titleLine .. " (" .. string.format(L.PLAYERS_SHORT, size) .. ")" end
+        GameTooltip:AddLine(titleLine, 1, 0.82, 0)
+        GameTooltip:AddLine(Theme.LongDate(ev.startTs) .. ", " .. Theme.HM(ev.startTs) .. " - " .. Theme.HM(ev.endTs), 1, 1, 1)
+        GameTooltip:AddLine(string.format(L.EVENT_ORGANIZER, ns.FormatPlayerName(ev.author, ev.class, ev.level)), 0.85, 0.88, 0.94)
+        if ev.note and ev.note ~= "" then
+            GameTooltip:AddLine(ev.note, 0.92, 0.86, 0.68, true)
+        end
+        GameTooltip:AddLine(string.format(L.ROSTER_COUNTS, #roster.yes, #roster.maybe, #roster.no), 0.9, 0.95, 1)
+        GameTooltip:AddLine(string.format(L.MY_CHECKIN_FMT, StatusText(myStatus)), 1, 1, 1)
+        GameTooltip:Show()
+    end)
+    row:SetScript("OnLeave", function(selfRow)
+        Theme.HoverOut(selfRow.hl)
+        EventsUI.grid:HideGhost()
+        GameTooltip:Hide()
+    end)
     return row
+end
+
+-- Selectable copy-paste modal for Discord export (<t:unix:F> timestamps).
+function EventsUI:OpenDiscordExport(ev)
+    if not ev then return end
+    if not self.discordDialog then
+        local dlg = Theme.CreateDialog("ScheduleWoWDiscordDialog", self.ui.frame, L.DISCORD_TITLE, 420, 260)
+        local hint = Theme.Font(dlg, "GameFontHighlightSmall", C.TEXT_MUTED)
+        hint:SetPoint("TOPLEFT", 18, -32)
+        hint:SetPoint("TOPRIGHT", -18, -32)
+        hint:SetJustifyH("LEFT")
+        hint:SetText(L.DISCORD_HINT)
+
+        local boxInset = Theme.CreateInset(dlg)
+        boxInset:SetPoint("TOPLEFT", 16, -62)
+        boxInset:SetPoint("BOTTOMRIGHT", -16, 48)
+
+        local sf, content, sb, setScroll = Theme.CreateScrollArea(boxInset, 24)
+        sf:SetPoint("TOPLEFT", 6, -6)
+        sf:SetPoint("BOTTOMRIGHT", -22, 6)
+        content:SetSize(356, 140)
+        sb:SetPoint("TOPRIGHT", boxInset, "TOPRIGHT", -4, -6)
+        sb:SetPoint("BOTTOMRIGHT", boxInset, "BOTTOMRIGHT", -4, 6)
+
+        local eb = CreateFrame("EditBox", nil, content)
+        eb:SetPoint("TOPLEFT", 2, -2)
+        eb:SetWidth(350)
+        eb:SetHeight(140)
+        if eb.SetMultiLine then eb:SetMultiLine(true) end
+        eb:SetAutoFocus(false)
+        if eb.SetFontObject then eb:SetFontObject("GameFontHighlightSmall") end
+        eb:SetScript("OnEscapePressed", function() dlg:Hide() end)
+        dlg.editBox = eb
+        dlg.setScroll = setScroll
+
+        local closeBtn = CreateFrame("Button", nil, dlg, "UIPanelButtonTemplate")
+        closeBtn:SetSize(96, 24)
+        closeBtn:SetPoint("BOTTOMRIGHT", -18, 14)
+        closeBtn:SetText(L.CLOSE)
+        closeBtn:SetScript("OnClick", function() dlg:Hide() end)
+        self.discordDialog = dlg
+    end
+    local dlg = self.discordDialog
+    local text = ns.FormatDiscordExport(ev, self:Roster(ev.id))
+    dlg.editBox:SetText(text)
+    if dlg.setScroll then dlg.setScroll(0) end
+    dlg:Show()
+    if dlg.editBox.SetFocus then dlg.editBox:SetFocus() end
+    if dlg.editBox.HighlightText then dlg.editBox:HighlightText() end
 end
 
 function EventsUI:CreateRosterSectionHeader()
@@ -561,14 +686,19 @@ function EventsUI:CreateRosterPlayerRow()
 
     row.name = Theme.Font(row, "GameFontHighlightSmall")
     row.name:SetPoint("LEFT", 5, 0)
-    row.name:SetPoint("RIGHT", row, "RIGHT", -104, 0)
+    row.name:SetPoint("RIGHT", row, "RIGHT", -108, 0)
     row.name:SetJustifyH("LEFT")
     row.name:SetWordWrap(false)
 
-    row.inv = Theme.SmallButton(row, L.INVITE, 56, 20)
+    row.inv = Theme.SmallButton(row, L.INVITE, 60, 20)
     row.inv:SetPoint("RIGHT", -44, 0)
     row.inv:SetScript("OnClick", function() ns.InvitePlayer(row.who) end)
     row.inv:SetAlpha(0.80)
+
+    row.inGroupTag = Theme.Font(row, "GameFontNormalSmall", C.SUCCESS)
+    row.inGroupTag:SetPoint("RIGHT", -46, 0)
+    row.inGroupTag:SetText(L.IN_GROUP_TAG)
+    row.inGroupTag:Hide()
 
     row.msg = Theme.SmallButton(row, L.WHISPER, 38, 20)
     row.msg:SetPoint("LEFT", row.inv, "RIGHT", 2, 0)
@@ -612,12 +742,19 @@ function EventsUI:CommitCheckin(status)
     end
 end
 
-function EventsUI:OnCheckinRoleToggled()
+function EventsUI:OnCheckinRoleToggled(clickedCb)
     if not self.selectedEventId then return end
     local my = ns:GetEventRoster(self.selectedEventId).myRsvp
     if not my then return end
     local roles = self:GetCheckedRoles()
-    if (my.status == "yes" or my.status == "maybe") and roles > 0 then
+    if my.status == "yes" or my.status == "maybe" then
+        if roles == 0 then
+            -- Never let UI checkboxes desync from an active sign-up that requires >= 1 role.
+            if clickedCb then clickedCb:SetChecked(true) end
+            Theme.Shake(self.checkinBox)
+            self.ui:Notify(L.NO_ROLE, "error")
+            return
+        end
         ns:SetMyRSVP(self.selectedEventId, my.status, roles)
     end
 end
@@ -699,20 +836,30 @@ function EventsUI:RenderGrid()
             card:ClearAllPoints()
             card:SetPoint("TOPLEFT", col, "TOPLEFT", xOff, -y0)
             card:SetSize(laneW, h)
+            local ended = (ev.endTs <= Theme.Now())
+            card:SetAlpha(ended and 0.58 or 1)
             card.bg:SetColorTexture(st.bg[1], st.bg[2], st.bg[3], st.bg[4])
             Theme.SetBorderColor(card.bd, isSel and C.BORDER_GOLD or st.bd, 0.98)
             card.stripe:SetColorTexture(st.bd[1], st.bd[2], st.bd[3], 1)
             card.stripe:SetShown(laneW >= 6)
 
             local icon = Theme.StatusIcon(myStatus, 11)
+            local narrow = (laneW < 56)
+            local labelTitle = narrow and ns.GetEventShortTitle(ev) or ns.GetEventTitle(ev)
             card.title:SetWidth(math.max(1, laneW - 9))
-            card.title:SetText((icon ~= "" and (icon .. " ") or "") .. ns.GetEventTitle(ev))
-            card.title:SetShown(h >= 17 and laneW >= 24)
+            card.title:SetText((icon ~= "" and (icon .. " ") or "") .. labelTitle)
+            card.title:SetShown(h >= 17 and laneW >= 22)
             Theme.SetGridTime(card.time, ev.startTs, ev.endTs, h >= 35 and laneW - 9 or 0)
-            card.counts:SetText(Theme.RoleCountsIcons(roster.roleCounts, 10, " "))
-            card.counts:SetShown(h >= 50 and card.counts:GetStringWidth() <= laneW - 9)
-
             local size = EventSize(ev)
+            if narrow then
+                local compact = size and string.format("%d/%d", #roster.yes, size) or tostring(#roster.yes)
+                card.counts:SetText(compact)
+                card.counts:SetShown(h >= 34 and laneW >= 24)
+            else
+                card.counts:SetText(Theme.RoleCountsIcons(roster.roleCounts, 10, " "))
+                card.counts:SetShown(h >= 50 and card.counts:GetStringWidth() <= laneW - 9)
+            end
+
             if size and h >= 24 and laneW >= 14 then
                 local frac = math.min(1, #roster.yes / size)
                 card.fill:SetWidth(math.max(1, (laneW - 8) * frac))
@@ -769,9 +916,23 @@ function EventsUI:RenderOverviewList()
 
     local w0 = self.ui.days[1]
     local w1 = Theme.AddDays(self.ui.days[7], 1)
+    if self.filterDay and (self.filterDay < w0 or self.filterDay >= w1) then
+        self.filterDay = nil
+    end
+    local f0, f1 = w0, w1
+    if self.filterDay then
+        f0 = self.filterDay
+        f1 = Theme.AddDays(self.filterDay, 1)
+        self.dayFilterChip.txt:SetText(Theme.LongDate(self.filterDay) .. "  " .. Theme.Color("MUTED", "x"))
+        self.dayFilterChip:SetWidth((self.dayFilterChip.txt:GetStringWidth() or 90) + 16)
+        self.dayFilterChip:Show()
+    else
+        self.dayFilterChip:Hide()
+    end
+
     local list = {}
     for _, ev in pairs(events) do
-        if not ev.deleted and ev.startTs < w1 and ev.endTs > w0 then
+        if not ev.deleted and ev.startTs < f1 and ev.endTs > f0 then
             list[#list + 1] = ev
         end
     end
@@ -821,14 +982,16 @@ function EventsUI:RenderEventDetail(ev)
         end
     end
     self.detTitle:SetText(titleStr)
-    self.detTitleFull = (#instIds > 1) and ns.GetEventTitle(ev) or nil
+    self.detTitleFull = ns.GetEventTitle(ev)
     self.detWhen:SetText(Theme.LongDate(ev.startTs) .. ", " .. Theme.HM(ev.startTs) .. " - " .. Theme.HM(ev.endTs))
     self.detAuthor:SetText(string.format(L.EVENT_ORGANIZER, ns.FormatPlayerName(ev.author, ev.class, ev.level)))
     if ev.note and ev.note ~= "" then
         self.detNote:SetText(ev.note)
+        self.detNoteFull = ev.note
         self.detNote:Show()
     else
         self.detNote:SetText("")
+        self.detNoteFull = nil
         self.detNote:Hide()
     end
 
@@ -873,17 +1036,31 @@ function EventsUI:RenderEventDetail(ev)
         y = y + 22
     end
 
+    local inGroupSet = ns.GetCurrentGroupMembersSet()
     local function AddPlayerRow(rv)
         local row = Theme.Acquire(self.rosterRowPool)
         row.who = rv.player
         row:ClearAllPoints()
         row:SetPoint("TOPLEFT", self.rosterContent, "TOPLEFT", 0, -y)
+        local isMe = (rv.player == ns.me)
+        local online = ns:IsPlayerOnline(rv.player)
+        local dot = ""
+        if not isMe then
+            if online == true then
+                dot = Theme.Color("ONLINE", "• ")
+            elseif online == false then
+                dot = Theme.Color("OFFLINE", "• ")
+            end
+        end
         local icons = rv.roles > 0 and (ns.RoleIconsInline(rv.roles, 13) .. " ") or ""
         local flexTag = ns.CountBits(rv.roles) > 1 and (" " .. Theme.Color("CYAN", "[" .. L.FLEX_TAG .. "]")) or ""
-        row.name:SetText(icons .. ns.FormatPlayerName(rv.player, rv.class, rv.level) .. flexTag)
-        local isMe = (rv.player == ns.me)
-        row.inv:SetShown(not isMe)
+        row.name:SetText(dot .. icons .. ns.FormatPlayerName(rv.player, rv.class, rv.level) .. flexTag)
+        local grouped = (not isMe) and (inGroupSet[rv.player] == true)
+        row.inGroupTag:SetShown(grouped)
+        row.inv:SetShown((not isMe) and (not grouped))
+        row.inv:SetEnabled(online ~= false)
         row.msg:SetShown(not isMe)
+        row:SetAlpha((not isMe and online == false) and 0.62 or 1)
         y = y + 27
     end
 
@@ -935,11 +1112,13 @@ end
 -- Create / Edit Event Modal
 ---------------------------------------------------------------------------
 function EventsUI:CreateModal()
-    local m = Theme.CreateDialog("ScheduleWoWEventModal", self.ui.frame, L.CREATE_EVENT, 424, 524)
+    local m = Theme.CreateDialog("ScheduleWoWEventModal", self.ui.frame, L.CREATE_EVENT, 424, 548)
     m:ClearAllPoints()
-    m:SetPoint("TOPRIGHT", self.ui.frame, "TOPRIGHT", -8, -26)
+    m:SetPoint("TOPRIGHT", self.ui.frame, "TOPRIGHT", -16, -42)
     m.mode = "raid"          -- "raid" | "dungeon" | "custom"
-    m.selectedInsts = { "bd" } -- ordered: the first pick is the event's main instance
+    m.selectedInsts = {}     -- ordered: the first pick is the event's main instance; empty = any raid/dungeon
+    m.instFilterText = ""
+    m.instMyLevelOnly = false
     m.dayTs = Theme.DayStart(Theme.Now())
     m.startMin = 20 * 60 + 30
     m.endMin = 23 * 60
@@ -948,7 +1127,7 @@ function EventsUI:CreateModal()
     typeLbl:SetPoint("TOPLEFT", 18, -34)
     typeLbl:SetText(L.EVENT_INSTANCE)
 
-    m.multiHint = Theme.Font(m, "GameFontDisableSmall")
+    m.multiHint = Theme.Font(m, "GameFontHighlightSmall", C.TEXT_MUTED)
     m.multiHint:SetPoint("TOPRIGHT", -20, -36)
     m.multiHint:SetJustifyH("RIGHT")
     m.multiHint:SetText(string.format(L.EVENT_MULTI_HINT, ns.MAX_EVENT_INSTANCES))
@@ -963,7 +1142,7 @@ function EventsUI:CreateModal()
         local b = Theme.Chip(m, info.label, 122, 22, function()
             if m.mode ~= info.key then
                 m.mode = info.key
-                EventsUI:RefreshModalMode()
+                EventsUI:RefreshModalMode(true)
                 Theme.FadeIn(m.mode == "custom" and m.titleBox or m.instInset, 0.14)
             end
         end)
@@ -975,14 +1154,39 @@ function EventsUI:CreateModal()
     local instInset = Theme.CreateInset(m)
     instInset:SetPoint("TOPLEFT", 18, -82)
     instInset:SetPoint("TOPRIGHT", -18, -82)
-    instInset:SetHeight(204)
+    instInset:SetHeight(228)
     m.instInset = instInset
 
+    -- Search + "My level" filter bar for the dungeon list
+    local searchBox = CreateFrame("EditBox", nil, instInset, "InputBoxTemplate")
+    searchBox:SetSize(256, 20)
+    searchBox:SetPoint("TOPLEFT", 14, -7)
+    searchBox:SetAutoFocus(false)
+    searchBox:SetMaxLetters(32)
+    searchBox:SetScript("OnEscapePressed", function(sb) sb:ClearFocus() end)
+    searchBox:SetScript("OnEnterPressed", function(sb) sb:ClearFocus() end)
+    local searchPh = Theme.Font(searchBox, "GameFontDisableSmall", C.TEXT_MUTED)
+    searchPh:SetPoint("LEFT", 4, 0)
+    searchPh:SetText(L.SEARCH_HINT)
+    searchBox:SetScript("OnTextChanged", function(sb)
+        local txt = sb:GetText() or ""
+        searchPh:SetShown(txt == "")
+        m.instFilterText = txt:lower()
+        EventsUI:RefreshModalMode(true)
+    end)
+    m.instSearch = searchBox
+
+    m.instLevelBtn = Theme.Chip(instInset, L.MY_LEVEL_ONLY, 92, 20, function()
+        m.instMyLevelOnly = not m.instMyLevelOnly
+        EventsUI:RefreshModalMode(true)
+    end)
+    m.instLevelBtn:SetPoint("LEFT", searchBox, "RIGHT", 8, 0)
+
     local isf, icontent, isb, isetScroll, iupdateThumb = Theme.CreateScrollArea(instInset, 24)
-    isf:SetPoint("TOPLEFT", 6, -6)
+    isf:SetPoint("TOPLEFT", 6, -32)
     isf:SetPoint("BOTTOMRIGHT", -22, 6)
     icontent:SetWidth(354)
-    isb:SetPoint("TOPRIGHT", instInset, "TOPRIGHT", -4, -6)
+    isb:SetPoint("TOPRIGHT", instInset, "TOPRIGHT", -4, -32)
     isb:SetPoint("BOTTOMRIGHT", instInset, "BOTTOMRIGHT", -4, 6)
     m.instSf, m.instContent, m.instSetScroll, m.instUpdateThumb = isf, icontent, isetScroll, iupdateThumb
 
@@ -999,7 +1203,13 @@ function EventsUI:CreateModal()
     titleBox:SetAutoFocus(false)
     titleBox:SetMaxLetters(ns.MAX_TITLE_LEN)
     titleBox:SetScript("OnEscapePressed", function(sb) sb:ClearFocus() end)
-    titleBox:SetScript("OnEnterPressed", function(sb) sb:ClearFocus() end)
+    titleBox:SetScript("OnEnterPressed", function(sb)
+        sb:ClearFocus()
+        EventsUI:SubmitModal()
+    end)
+    titleBox:SetScript("OnTabPressed", function()
+        if m.noteBox and m.noteBox.SetFocus then m.noteBox:SetFocus() end
+    end)
     titleBox:SetScript("OnTextChanged", function() Theme.ClearDialogError(m) end)
     titleBox:Hide()
     m.titleBox = titleBox
@@ -1065,6 +1275,9 @@ function EventsUI:CreateModal()
     end)
     m.endStep:SetPoint("TOPLEFT", 110, pickerY - 61)
 
+    m.durationLabel = Theme.Font(fields, "GameFontHighlightSmall", C.GOLD)
+    m.durationLabel:SetPoint("LEFT", m.endStep, "RIGHT", 16, 16)
+
     local noteLbl = Theme.Font(fields, "GameFontNormalSmall", C.TEXT_MUTED)
     noteLbl:SetPoint("TOPLEFT", 18, pickerY - 98)
     noteLbl:SetText(L.EVENT_NOTE)
@@ -1075,16 +1288,20 @@ function EventsUI:CreateModal()
     noteBox:SetAutoFocus(false)
     noteBox:SetMaxLetters(ns.MAX_NOTE_LEN)
     noteBox:SetScript("OnEscapePressed", function(sb) sb:ClearFocus() end)
-    noteBox:SetScript("OnEnterPressed", function(sb) sb:ClearFocus() end)
+    noteBox:SetScript("OnEnterPressed", function(sb)
+        sb:ClearFocus()
+        EventsUI:SubmitModal()
+    end)
+    noteBox:SetScript("OnTabPressed", function()
+        if m.mode == "custom" and m.titleBox and m.titleBox.SetFocus then m.titleBox:SetFocus() end
+    end)
     m.noteBox = noteBox
 
-    m.delBtn = CreateFrame("Button", nil, m, "UIPanelButtonTemplate")
-    m.delBtn:SetSize(96, 24)
-    m.delBtn:SetPoint("BOTTOMLEFT", 18, 16)
-    m.delBtn:SetText(L.DELETE)
-    m.delBtn:SetScript("OnClick", function()
-        EventsUI:ConfirmDelete(m.editEvent, function() m:Hide() end)
+    m.delBtn = Theme.DangerButton(m, L.DELETE, 96, 24, function()
+        local ev = (m.editEventId and ns:Events() and ns:Events()[m.editEventId]) or m.editEvent
+        EventsUI:ConfirmDelete(ev, function() m:Hide() end)
     end)
+    m.delBtn:SetPoint("BOTTOMLEFT", 18, 16)
 
     m.saveBtn = CreateFrame("Button", nil, m, "UIPanelButtonTemplate")
     m.saveBtn:SetSize(96, 24)
@@ -1092,16 +1309,13 @@ function EventsUI:CreateModal()
     m.saveBtn:SetText(L.SAVE)
     m.saveBtn:SetScript("OnClick", function() EventsUI:SubmitModal() end)
 
-    m.cancelBtn = CreateFrame("Button", nil, m, "UIPanelButtonTemplate")
-    m.cancelBtn:SetSize(84, 24)
+    m.cancelBtn = Theme.SecondaryButton(m, L.CANCEL, 84, 24, function() m:Hide() end)
     m.cancelBtn:SetPoint("RIGHT", m.saveBtn, "LEFT", -6, 0)
-    m.cancelBtn:SetText(L.CANCEL)
-    m.cancelBtn:SetScript("OnClick", function() m:Hide() end)
 
     self.modal = m
 end
 
-function EventsUI:RefreshModalMode()
+function EventsUI:RefreshModalMode(resetScroll)
     local m = self.modal
     if not m then return end
     for _, b in ipairs(m.modeBtns) do
@@ -1117,17 +1331,24 @@ function EventsUI:RefreshModalMode()
         return
     end
 
-    m:SetHeight(524)
+    m:SetHeight(548)
     m.titleBox:Hide()
     m.titleHint:Hide()
     m.instInset:Show()
     m.multiHint:Show()
+    local isDungeon = (m.mode == "dungeon")
+    m.instSearch:SetShown(isDungeon)
+    m.instLevelBtn:SetShown(isDungeon)
+    Theme.SetChipActive(m.instLevelBtn, m.instMyLevelOnly)
+    m.instSf:ClearAllPoints()
+    m.instSf:SetPoint("TOPLEFT", 6, isDungeon and -32 or -6)
+    m.instSf:SetPoint("BOTTOMRIGHT", -22, 6)
 
     Theme.ReleaseAll(m.instHeaderPool)
     Theme.ReleaseAll(m.instBtnPool)
 
     local list = ns.Instances:GetByType(m.mode)
-    -- Keep only the picks of the current type; default to the first instance of the list.
+    -- Keep only the picks of the current type. No pick = "any raid / any dungeon" (decided later).
     local kept, selectedSet = {}, {}
     for _, id in ipairs(m.selectedInsts or {}) do
         local inst = ns.Instances:Get(id)
@@ -1136,51 +1357,76 @@ function EventsUI:RefreshModalMode()
             selectedSet[id] = true
         end
     end
-    if #kept == 0 and list[1] then
-        kept[1] = list[1].id
-        selectedSet[list[1].id] = true
-    end
     m.selectedInsts = kept
 
+    local query = isDungeon and (m.instFilterText or "") or ""
+    local myLevel = (UnitLevel and tonumber(UnitLevel("player"))) or 60
     local y = 4
+
+    -- First row: "Any raid" / "Any dungeon", checked while no specific instance is picked.
+    local anySelected = (#kept == 0)
+    local anyBtn = Theme.Acquire(m.instBtnPool)
+    anyBtn:ClearAllPoints()
+    anyBtn:SetPoint("TOPLEFT", m.instContent, "TOPLEFT", 2, -y)
+    local anyMark = anySelected and Theme.Icon(Theme.ICON.CHECK, 14)
+        or "|TInterface\\Buttons\\UI-CheckBox-Up:14:14|t"
+    anyBtn.txt:SetText(anyMark .. " " .. Theme.Color("ANY", isDungeon and L.ANY_DUNGEON or L.ANY_RAID))
+    Theme.SetChipActive(anyBtn, anySelected, C.BORDER_GOLD, C.SELECTED_BG)
+    anyBtn:SetScript("OnClick", function()
+        Theme.ClearDialogError(m)
+        m.selectedInsts = {}
+        EventsUI:RefreshModalMode()
+    end)
+    m.instAnyBtn = anyBtn
+    y = y + 26
     local upcomingShown = false
     for _, inst in ipairs(list) do
-        if m.mode == "raid" and inst.upcoming and not upcomingShown then
-            upcomingShown = true
-            y = y + 4
-            local hdr = Theme.Acquire(m.instHeaderPool)
-            hdr:ClearAllPoints()
-            hdr:SetPoint("TOPLEFT", m.instContent, "TOPLEFT", 6, -y)
-            hdr:SetText("— " .. L.UPCOMING .. " —")
-            y = y + 18
-        end
-
-        local b = Theme.Acquire(m.instBtnPool)
-        b:ClearAllPoints()
-        b:SetPoint("TOPLEFT", m.instContent, "TOPLEFT", 2, -y)
         local name = ns.Instances:GetName(inst.id)
-        local meta = m.mode == "dungeon"
-            and string.format(" (%s)", ns.Instances:GetLevelText(inst))
-            or string.format(" (%s)", string.format(L.PLAYERS_SHORT, inst.size))
-        local badge = inst.forever and (" " .. Theme.Color("CYAN", "[" .. L.FOREVER_TAG .. "]")) or ""
+        local short = ns.Instances:GetShortName(inst.id)
         local isSelected = selectedSet[inst.id] == true
-        local mark = isSelected and Theme.Icon(Theme.ICON.CHECK, 14)
-            or "|TInterface\\Buttons\\UI-CheckBox-Up:14:14|t"
-        b.txt:SetText(mark .. " " .. Theme.Color(inst.upcoming and "DIM" or "WHITE", name) .. Theme.Color("MUTED", meta) .. badge)
-        Theme.SetChipActive(b, isSelected, C.BORDER_GOLD, C.SELECTED_BG)
-        if not isSelected then b.txt:SetTextColor(1, 1, 1) end
+        local matchSearch = (query == "")
+            or name:lower():find(query, 1, true)
+            or short:lower():find(query, 1, true)
+        local matchLevel = (not isDungeon) or (not m.instMyLevelOnly) or isSelected
+            or (myLevel >= inst.minLevel - 4 and myLevel <= inst.maxLevel + 4)
 
-        b:SetScript("OnClick", function()
-            EventsUI:ToggleModalInstance(inst.id)
-        end)
-        y = y + 24
+        if matchSearch and matchLevel then
+            if m.mode == "raid" and inst.upcoming and not upcomingShown then
+                upcomingShown = true
+                y = y + 4
+                local hdr = Theme.Acquire(m.instHeaderPool)
+                hdr:ClearAllPoints()
+                hdr:SetPoint("TOPLEFT", m.instContent, "TOPLEFT", 6, -y)
+                hdr:SetText("— " .. L.UPCOMING .. " —")
+                y = y + 18
+            end
+
+            local b = Theme.Acquire(m.instBtnPool)
+            b:ClearAllPoints()
+            b:SetPoint("TOPLEFT", m.instContent, "TOPLEFT", 2, -y)
+            local meta = isDungeon
+                and string.format(" (%s)", ns.Instances:GetLevelText(inst))
+                or string.format(" (%s)", string.format(L.PLAYERS_SHORT, inst.size))
+            local badge = inst.forever and (" " .. Theme.Color("CYAN", "[" .. L.FOREVER_TAG .. "]")) or ""
+            local mark = isSelected and Theme.Icon(Theme.ICON.CHECK, 14)
+                or "|TInterface\\Buttons\\UI-CheckBox-Up:14:14|t"
+            b.txt:SetText(mark .. " " .. Theme.Color(inst.upcoming and "DIM" or "WHITE", name) .. Theme.Color("MUTED", meta) .. badge)
+            Theme.SetChipActive(b, isSelected, C.BORDER_GOLD, C.SELECTED_BG)
+            if not isSelected then b.txt:SetTextColor(1, 1, 1) end
+
+            b:SetScript("OnClick", function()
+                EventsUI:ToggleModalInstance(inst.id)
+            end)
+            y = y + 24
+        end
     end
 
-    m.instContent:SetHeight(math.max(10, y))
+    m.instContent:SetHeight(math.max(10, y + 4))
+    if resetScroll then m.instSetScroll(0) end
     m.instUpdateThumb()
 end
 
--- Checks / unchecks an instance. The last one can't be unchecked (an event needs a title).
+-- Checks / unchecks an instance. Unchecking the last one falls back to "any raid / any dungeon".
 function EventsUI:ToggleModalInstance(id)
     local m = self.modal
     if not m then return end
@@ -1188,7 +1434,7 @@ function EventsUI:ToggleModalInstance(id)
     local sel = m.selectedInsts or {}
     for i, cur in ipairs(sel) do
         if cur == id then
-            if #sel > 1 then table.remove(sel, i) end
+            table.remove(sel, i)
             self:RefreshModalMode()
             return
         end
@@ -1208,6 +1454,9 @@ function EventsUI:RefreshModalPickers()
     m.dateStep.val:SetText(Theme.LongDateYear(m.dayTs))
     m.startStep.val:SetText(Theme.FormatMinutes(m.startMin))
     m.endStep.val:SetText(Theme.FormatMinutes(m.endMin))
+    if m.durationLabel then
+        m.durationLabel:SetText(FormatDuration(m.endMin - m.startMin))
+    end
     local now = Theme.Now()
     m.dateStep.prev:SetEnabled(m.dayTs > Theme.DayStart(now))
     m.dateStep.next:SetEnabled(m.dayTs < Theme.DayStart(now + ns.MAX_AHEAD))
@@ -1222,6 +1471,7 @@ function EventsUI:OpenCreateModal(prefillStart, prefillEnd)
     if not self.modal then self:CreateModal() end
     local m = self.modal
     m.editEvent = nil
+    m.editEventId = nil
     Theme.SetDialogTitle(m, L.CREATE_EVENT)
     m.delBtn:Hide()
 
@@ -1245,10 +1495,15 @@ function EventsUI:OpenCreateModal(prefillStart, prefillEnd)
     end
 
     m.mode = "raid"
-    m.selectedInsts = { "bd" }
+    m.selectedInsts = {}
+    m.instFilterText = ""
+    if m.instSearch then
+        m.instSearch:SetText("")
+        m.instSearch:ClearFocus()
+    end
     m.titleBox:SetText("")
     m.noteBox:SetText("")
-    self:RefreshModalMode()
+    self:RefreshModalMode(true)
     self:RefreshModalPickers()
     m:Show()
 end
@@ -1261,6 +1516,7 @@ function EventsUI:OpenEditModal(ev)
     if not self.modal then self:CreateModal() end
     local m = self.modal
     m.editEvent = ev
+    m.editEventId = ev.id
     Theme.SetDialogTitle(m, L.EDIT_EVENT)
     m.delBtn:Show()
 
@@ -1274,13 +1530,22 @@ function EventsUI:OpenEditModal(ev)
         m.mode = inst.type
         m.selectedInsts = ns.GetEventInstances(ev)
         m.titleBox:SetText("")
+    elseif ns.GetGenericEventKind(ev) then
+        m.mode = ns.GetGenericEventKind(ev)
+        m.selectedInsts = {}
+        m.titleBox:SetText("")
     else
         m.mode = "custom"
         m.selectedInsts = {}
         m.titleBox:SetText(ev.title or "")
     end
+    m.instFilterText = ""
+    if m.instSearch then
+        m.instSearch:SetText("")
+        m.instSearch:ClearFocus()
+    end
     m.noteBox:SetText(ev.note or "")
-    self:RefreshModalMode()
+    self:RefreshModalMode(true)
     self:RefreshModalPickers()
     m:Show()
 end
@@ -1311,8 +1576,8 @@ function EventsUI:SubmitModal()
     if m.mode ~= "custom" then
         for i, id in ipairs(m.selectedInsts or {}) do instances[i] = id end
         if #instances == 0 then
-            Theme.DialogError(m, L.EVENT_NO_TITLE)
-            return
+            -- "Any raid / any dungeon": a generic event without a specific instance.
+            title = ns.GENERIC_EVENT_TITLES[m.mode] or ""
         end
     end
 
@@ -1325,8 +1590,8 @@ function EventsUI:SubmitModal()
     }
 
     local res
-    if m.editEvent then
-        res = ns:UpdateEvent(m.editEvent.id, opts)
+    if m.editEventId or m.editEvent then
+        res = ns:UpdateEvent(m.editEventId or m.editEvent.id, opts)
     else
         res = ns:AddEvent(opts)
     end
@@ -1335,5 +1600,7 @@ function EventsUI:SubmitModal()
         m:Hide()
         self.ui:Notify(L.EVENT_SAVED, "success")
         self.ui:Refresh()
+    else
+        Theme.DialogError(m, L.EVENT_SAVE_FAILED)
     end
 end

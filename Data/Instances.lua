@@ -9,56 +9,56 @@ local LIST = {
     -----------------------------------------------------------------------
     -- Dungeons (5 players) — New WoW Forever dungeons (forever = true)
     -----------------------------------------------------------------------
-    { id = "ht",    type = "dungeon", minLevel = 13, maxLevel = 18, size = 5, forever = true,  upcoming = false, fr = "Salle des Thanes",            en = "Hall of Thanes" },
-    { id = "rol",   type = "dungeon", minLevel = 15, maxLevel = 20, size = 5, forever = true,  upcoming = false, fr = "Ruines de Lordaeron",         en = "Ruins of Lordaeron" },
-    { id = "exc",   type = "dungeon", minLevel = 24, maxLevel = 31, size = 5, forever = true,  upcoming = false, fr = "Site de fouilles",            en = "Excavation Site" },
-    { id = "dal",   type = "dungeon", minLevel = 28, maxLevel = 33, size = 5, forever = true,  upcoming = false, fr = "Cité de Dalaran",             en = "City of Dalaran" },
-    { id = "dc",    type = "dungeon", minLevel = 35, maxLevel = 40, size = 5, forever = true,  upcoming = false, fr = "Cité Submergée",              en = "The Drowned City" },
-    { id = "krol",  type = "dungeon", minLevel = 40, maxLevel = 45, size = 5, forever = true,  upcoming = false, fr = "Bastion Krol'dok",            en = "Krol'dok Stronghold" },
-    { id = "alcaz", type = "dungeon", minLevel = 48, maxLevel = 53, size = 5, forever = true,  upcoming = false, fr = "Prison d'Alcaz",              en = "Alcaz Prison" },
-    { id = "bmh",   type = "dungeon", minLevel = 55, maxLevel = 60, size = 5, forever = true,  upcoming = false, fr = "Repaire des Noiregueules",    en = "Blackmaw Hold" },
-    { id = "st_f",  type = "dungeon", minLevel = 58, maxLevel = 60, size = 5, forever = true,  upcoming = false, fr = "Terrasse du Façonneur",       en = "Shaper's Terrace" },
+    { id = "ht",    short = "Thanes", type = "dungeon", minLevel = 13, maxLevel = 18, size = 5, forever = true,  upcoming = false, fr = "Salle des Thanes",            en = "Hall of Thanes" },
+    { id = "rol",   short = "RoL",    type = "dungeon", minLevel = 15, maxLevel = 20, size = 5, forever = true,  upcoming = false, fr = "Ruines de Lordaeron",         en = "Ruins of Lordaeron" },
+    { id = "exc",   short = "Excav",  type = "dungeon", minLevel = 24, maxLevel = 31, size = 5, forever = true,  upcoming = false, fr = "Site de fouilles",            en = "Excavation Site" },
+    { id = "dal",   short = "Dal",    type = "dungeon", minLevel = 28, maxLevel = 33, size = 5, forever = true,  upcoming = false, fr = "Cité de Dalaran",             en = "City of Dalaran" },
+    { id = "dc",    short = "DC",     type = "dungeon", minLevel = 35, maxLevel = 40, size = 5, forever = true,  upcoming = false, fr = "Cité Submergée",              en = "The Drowned City" },
+    { id = "krol",  short = "Krol",   type = "dungeon", minLevel = 40, maxLevel = 45, size = 5, forever = true,  upcoming = false, fr = "Bastion Krol'dok",            en = "Krol'dok Stronghold" },
+    { id = "alcaz", short = "Alcaz",  type = "dungeon", minLevel = 48, maxLevel = 53, size = 5, forever = true,  upcoming = false, fr = "Prison d'Alcaz",              en = "Alcaz Prison" },
+    { id = "bmh",   short = "BMH",    type = "dungeon", minLevel = 55, maxLevel = 60, size = 5, forever = true,  upcoming = false, fr = "Repaire des Noiregueules",    en = "Blackmaw Hold" },
+    { id = "st_f",  short = "Shaper", type = "dungeon", minLevel = 58, maxLevel = 60, size = 5, forever = true,  upcoming = false, fr = "Terrasse du Façonneur",       en = "Shaper's Terrace" },
 
     -----------------------------------------------------------------------
     -- Dungeons (5 players) — Vanilla dungeons (forever = false)
     -----------------------------------------------------------------------
-    { id = "rfc",   type = "dungeon", minLevel = 13, maxLevel = 18, size = 5, forever = false, upcoming = false, fr = "Gouffre de Ragefeu",          en = "Ragefire Chasm" },
-    { id = "dm",    type = "dungeon", minLevel = 15, maxLevel = 22, size = 5, forever = false, upcoming = false, fr = "Mortemines",                  en = "The Deadmines" },
-    { id = "wc",    type = "dungeon", minLevel = 15, maxLevel = 22, size = 5, forever = false, upcoming = false, fr = "Cavernes des Lamentations",   en = "Wailing Caverns" },
-    { id = "sfk",   type = "dungeon", minLevel = 18, maxLevel = 26, size = 5, forever = false, upcoming = false, fr = "Donjon d'Ombrecroc",          en = "Shadowfang Keep" },
-    { id = "stock", type = "dungeon", minLevel = 20, maxLevel = 29, size = 5, forever = false, upcoming = false, fr = "La Prison",                   en = "The Stockade" },
-    { id = "bfd",   type = "dungeon", minLevel = 20, maxLevel = 27, size = 5, forever = false, upcoming = false, fr = "Profondeurs de Brassenoire",  en = "Blackfathom Deeps" },
-    { id = "gnom",  type = "dungeon", minLevel = 24, maxLevel = 34, size = 5, forever = false, upcoming = false, fr = "Gnomeregan",                  en = "Gnomeregan" },
-    { id = "rfk",   type = "dungeon", minLevel = 25, maxLevel = 35, size = 5, forever = false, upcoming = false, fr = "Kraal de Tranchebauge",       en = "Razorfen Kraul" },
-    { id = "sm",    type = "dungeon", minLevel = 28, maxLevel = 45, size = 5, forever = false, upcoming = false, fr = "Monastère Écarlate",          en = "Scarlet Monastery" },
-    { id = "rfd",   type = "dungeon", minLevel = 35, maxLevel = 44, size = 5, forever = false, upcoming = false, fr = "Souilles de Tranchebauge",    en = "Razorfen Downs" },
-    { id = "ulda",  type = "dungeon", minLevel = 35, maxLevel = 45, size = 5, forever = false, upcoming = false, fr = "Uldaman",                     en = "Uldaman" },
-    { id = "zf",    type = "dungeon", minLevel = 43, maxLevel = 50, size = 5, forever = false, upcoming = false, fr = "Zul'Farrak",                  en = "Zul'Farrak" },
-    { id = "mara",  type = "dungeon", minLevel = 45, maxLevel = 54, size = 5, forever = false, upcoming = false, fr = "Maraudon",                    en = "Maraudon" },
-    { id = "st",    type = "dungeon", minLevel = 45, maxLevel = 55, size = 5, forever = false, upcoming = false, fr = "Temple d'Atal'Hakkar",        en = "The Temple of Atal'Hakkar" },
-    { id = "brd",   type = "dungeon", minLevel = 52, maxLevel = 60, size = 5, forever = false, upcoming = false, fr = "Profondeurs de Rochenoire",   en = "Blackrock Depths" },
-    { id = "lbrs",  type = "dungeon", minLevel = 55, maxLevel = 60, size = 5, forever = false, upcoming = false, fr = "Pic de Rochenoire Inférieur", en = "Lower Blackrock Spire" },
-    { id = "ubrs",  type = "dungeon", minLevel = 55, maxLevel = 60, size = 5, forever = false, upcoming = false, fr = "Pic de Rochenoire Supérieur", en = "Upper Blackrock Spire" },
-    { id = "strat", type = "dungeon", minLevel = 55, maxLevel = 60, size = 5, forever = false, upcoming = false, fr = "Stratholme",                  en = "Stratholme" },
-    { id = "dml",   type = "dungeon", minLevel = 56, maxLevel = 60, size = 5, forever = false, upcoming = false, fr = "Hache-Tripes",                en = "Dire Maul" },
-    { id = "scholo",type = "dungeon", minLevel = 58, maxLevel = 60, size = 5, forever = false, upcoming = false, fr = "Scholomance",                 en = "Scholomance" },
+    { id = "rfc",   short = "RFC",    type = "dungeon", minLevel = 13, maxLevel = 18, size = 5, forever = false, upcoming = false, fr = "Gouffre de Ragefeu",          en = "Ragefire Chasm" },
+    { id = "dm",    short = "DM",     type = "dungeon", minLevel = 15, maxLevel = 22, size = 5, forever = false, upcoming = false, fr = "Mortemines",                  en = "The Deadmines" },
+    { id = "wc",    short = "WC",     type = "dungeon", minLevel = 15, maxLevel = 22, size = 5, forever = false, upcoming = false, fr = "Cavernes des Lamentations",   en = "Wailing Caverns" },
+    { id = "sfk",   short = "SFK",    type = "dungeon", minLevel = 18, maxLevel = 26, size = 5, forever = false, upcoming = false, fr = "Donjon d'Ombrecroc",          en = "Shadowfang Keep" },
+    { id = "stock", short = "Stock",  type = "dungeon", minLevel = 20, maxLevel = 29, size = 5, forever = false, upcoming = false, fr = "La Prison",                   en = "The Stockade" },
+    { id = "bfd",   short = "BFD",    type = "dungeon", minLevel = 20, maxLevel = 27, size = 5, forever = false, upcoming = false, fr = "Profondeurs de Brassenoire",  en = "Blackfathom Deeps" },
+    { id = "gnom",  short = "Gnom",   type = "dungeon", minLevel = 24, maxLevel = 34, size = 5, forever = false, upcoming = false, fr = "Gnomeregan",                  en = "Gnomeregan" },
+    { id = "rfk",   short = "RFK",    type = "dungeon", minLevel = 25, maxLevel = 35, size = 5, forever = false, upcoming = false, fr = "Kraal de Tranchebauge",       en = "Razorfen Kraul" },
+    { id = "sm",    short = "SM",     type = "dungeon", minLevel = 28, maxLevel = 45, size = 5, forever = false, upcoming = false, fr = "Monastère Écarlate",          en = "Scarlet Monastery" },
+    { id = "rfd",   short = "RFD",    type = "dungeon", minLevel = 35, maxLevel = 44, size = 5, forever = false, upcoming = false, fr = "Souilles de Tranchebauge",    en = "Razorfen Downs" },
+    { id = "ulda",  short = "Ulda",   type = "dungeon", minLevel = 35, maxLevel = 45, size = 5, forever = false, upcoming = false, fr = "Uldaman",                     en = "Uldaman" },
+    { id = "zf",    short = "ZF",     type = "dungeon", minLevel = 43, maxLevel = 50, size = 5, forever = false, upcoming = false, fr = "Zul'Farrak",                  en = "Zul'Farrak" },
+    { id = "mara",  short = "Mara",   type = "dungeon", minLevel = 45, maxLevel = 54, size = 5, forever = false, upcoming = false, fr = "Maraudon",                    en = "Maraudon" },
+    { id = "st",    short = "ST",     type = "dungeon", minLevel = 45, maxLevel = 55, size = 5, forever = false, upcoming = false, fr = "Temple d'Atal'Hakkar",        en = "The Temple of Atal'Hakkar" },
+    { id = "brd",   short = "BRD",    type = "dungeon", minLevel = 52, maxLevel = 60, size = 5, forever = false, upcoming = false, fr = "Profondeurs de Rochenoire",   en = "Blackrock Depths" },
+    { id = "lbrs",  short = "LBRS",   type = "dungeon", minLevel = 55, maxLevel = 60, size = 5, forever = false, upcoming = false, fr = "Pic de Rochenoire Inférieur", en = "Lower Blackrock Spire" },
+    { id = "ubrs",  short = "UBRS",   type = "dungeon", minLevel = 55, maxLevel = 60, size = 5, forever = false, upcoming = false, fr = "Pic de Rochenoire Supérieur", en = "Upper Blackrock Spire" },
+    { id = "strat", short = "Strat",  type = "dungeon", minLevel = 55, maxLevel = 60, size = 5, forever = false, upcoming = false, fr = "Stratholme",                  en = "Stratholme" },
+    { id = "dml",   short = "DireM",  type = "dungeon", minLevel = 56, maxLevel = 60, size = 5, forever = false, upcoming = false, fr = "Hache-Tripes",                en = "Dire Maul" },
+    { id = "scholo",short = "Scholo", type = "dungeon", minLevel = 58, maxLevel = 60, size = 5, forever = false, upcoming = false, fr = "Scholomance",                 en = "Scholomance" },
 
     -----------------------------------------------------------------------
     -- Raids (level 60) — Forever launch (upcoming = false)
     -----------------------------------------------------------------------
-    { id = "bd",    type = "raid",    minLevel = 60, maxLevel = 60, size = 10, forever = true,  upcoming = false, fr = "Profondeurs des Saisons",    en = "Barrow Deeps" },
-    { id = "hyjal", type = "raid",    minLevel = 60, maxLevel = 60, size = 20, forever = true,  upcoming = false, fr = "Sommet d'Hyjal",             en = "Hyjal Summit" },
-    { id = "ony",   type = "raid",    minLevel = 60, maxLevel = 60, size = 40, forever = false, upcoming = false, fr = "Repaire d'Onyxia",           en = "Onyxia's Lair" },
+    { id = "bd",    short = "BD",     type = "raid",    minLevel = 60, maxLevel = 60, size = 10, forever = true,  upcoming = false, fr = "Profondeurs des Saisons",    en = "Barrow Deeps" },
+    { id = "hyjal", short = "Hyjal",  type = "raid",    minLevel = 60, maxLevel = 60, size = 20, forever = true,  upcoming = false, fr = "Sommet d'Hyjal",             en = "Hyjal Summit" },
+    { id = "ony",   short = "Ony",    type = "raid",    minLevel = 60, maxLevel = 60, size = 40, forever = false, upcoming = false, fr = "Repaire d'Onyxia",           en = "Onyxia's Lair" },
 
     -----------------------------------------------------------------------
     -- Raids (level 60) — Later phases (upcoming = true)
     -----------------------------------------------------------------------
-    { id = "mc",    type = "raid",    minLevel = 60, maxLevel = 60, size = 40, forever = false, upcoming = true,  fr = "Cœur du Magma",              en = "Molten Core" },
-    { id = "bwl",   type = "raid",    minLevel = 60, maxLevel = 60, size = 40, forever = false, upcoming = true,  fr = "Repaire de l'Aile noire",    en = "Blackwing Lair" },
-    { id = "zg",    type = "raid",    minLevel = 60, maxLevel = 60, size = 20, forever = false, upcoming = true,  fr = "Zul'Gurub",                  en = "Zul'Gurub" },
-    { id = "aq20",  type = "raid",    minLevel = 60, maxLevel = 60, size = 20, forever = false, upcoming = true,  fr = "Ruines d'Ahn'Qiraj",         en = "Ruins of Ahn'Qiraj" },
-    { id = "aq40",  type = "raid",    minLevel = 60, maxLevel = 60, size = 40, forever = false, upcoming = true,  fr = "Temple d'Ahn'Qiraj",         en = "Temple of Ahn'Qiraj" },
-    { id = "naxx",  type = "raid",    minLevel = 60, maxLevel = 60, size = 40, forever = false, upcoming = true,  fr = "Naxxramas",                  en = "Naxxramas" },
+    { id = "mc",    short = "MC",     type = "raid",    minLevel = 60, maxLevel = 60, size = 40, forever = false, upcoming = true,  fr = "Cœur du Magma",              en = "Molten Core" },
+    { id = "bwl",   short = "BWL",    type = "raid",    minLevel = 60, maxLevel = 60, size = 40, forever = false, upcoming = true,  fr = "Repaire de l'Aile noire",    en = "Blackwing Lair" },
+    { id = "zg",    short = "ZG",     type = "raid",    minLevel = 60, maxLevel = 60, size = 20, forever = false, upcoming = true,  fr = "Zul'Gurub",                  en = "Zul'Gurub" },
+    { id = "aq20",  short = "AQ20",   type = "raid",    minLevel = 60, maxLevel = 60, size = 20, forever = false, upcoming = true,  fr = "Ruines d'Ahn'Qiraj",         en = "Ruins of Ahn'Qiraj" },
+    { id = "aq40",  short = "AQ40",   type = "raid",    minLevel = 60, maxLevel = 60, size = 40, forever = false, upcoming = true,  fr = "Temple d'Ahn'Qiraj",         en = "Temple of Ahn'Qiraj" },
+    { id = "naxx",  short = "Naxx",   type = "raid",    minLevel = 60, maxLevel = 60, size = 40, forever = false, upcoming = true,  fr = "Naxxramas",                  en = "Naxxramas" },
 }
 
 local BY_ID = {}
@@ -101,10 +101,10 @@ local function Region(file, texW, texH, l, r, t, b, shade)
 end
 for id, file in pairs(ART_LOADSCREEN) do ART[id] = Region(file, 2992, 1684, 0, 1, 0, 1) end
 -- Lore paintings: inset to leave out their torn-paper frame
-for id, file in pairs(ART_LORE) do ART[id] = Region(file, 512, 512, 0.043, 0.690, 0.076, 0.573, 0.6) end
+for id, file in pairs(ART_LORE) do ART[id] = Region(file, 512, 512, 0.043, 0.690, 0.076, 0.573, 0.8) end
 -- Onyxia has neither: Encounter Journal button (UI-EJ-DUNGEONBUTTON-Onyxia, 175x95 in a 256x128 file,
 -- inset past its rounded corners)
-ART.ony = Region(1396589, 256, 128, 0.02, 0.663, 0.022, 0.72, 0.6)
+ART.ony = Region(1396589, 256, 128, 0.02, 0.663, 0.022, 0.72, 0.8)
 for id, spec in pairs(ART) do spec.focus = FOCUS[id] or 0.5 end
 
 -- { file, aspect, l, r, t, b, focus [, shade] } (aspect of the l..r / t..b region; shade = opacity
@@ -131,6 +131,12 @@ function Instances:GetName(id, locale)
     local inst = BY_ID[id]
     if not inst then return id or "" end
     return IsFrench(locale) and inst.fr or inst.en
+end
+
+function Instances:GetShortName(id)
+    local inst = BY_ID[id]
+    if not inst then return id or "" end
+    return inst.short or id:upper()
 end
 
 function Instances:GetLevelText(inst)

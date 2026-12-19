@@ -1,4 +1,4 @@
--- ScheduleWoW v0.3: Out-of-game 3-client simulation test suite
+-- ScheduleWoW v0.7: Out-of-game multi-client simulation, adversarial security & UI test suite
 -- Compatible with Lua 5.1, LuaJIT, Lua 5.3, Lua 5.4, and Fengari.
 --
 -- Verifies:
@@ -100,6 +100,7 @@ local Bus = {
     maxPacketBytes = 0,
     guildMembers = {},
     guildRanks = {}, -- name -> rank index (0 = Guild Master), default 3
+    guildOnline = {}, -- name -> false when explicitly offline (default true)
 }
 
 function Bus:Reset()
@@ -110,6 +111,7 @@ function Bus:Reset()
     self.maxPacketBytes = 0
     self.guildMembers = {}
     self.guildRanks = {}
+    self.guildOnline = {}
 end
 
 function Bus:Advance(sec)
@@ -186,6 +188,7 @@ local function CreateClient(cfg)
         isLeader = true,
         groupMembers = {},
         invitesSent = {},
+        chatSent = {},
         raidConversions = 0,
         logs = {},
         tickers = {},
@@ -196,7 +199,28 @@ local function CreateClient(cfg)
     local ns = {}
     client.ns = ns
 
-    local env = setmetatable({}, { __index = _G })
+    local ALLOWED_GLOBALS = {
+        ScheduleWoWDB = true,
+        SLASH_SCHEDULEWOW1 = true,
+        SLASH_SCHEDULEWOW2 = true,
+        BINDING_HEADER_SCHEDULEWOW = true,
+        BINDING_NAME_SCHEDULEWOW_TOGGLE = true,
+    }
+    local rawEnv = {}
+    local env = setmetatable(rawEnv, {
+        __index = _G,
+        __newindex = function(t, k, v)
+            if not ALLOWED_GLOBALS[k] and not client._allowMockGlobal then
+                local info = debug and debug.getinfo and debug.getinfo(2, "S")
+                local src = info and info.source or ""
+                if not src:find("test_sync.lua", 1, true) then
+                    error("Unexpected global write in addon code (" .. src .. "): " .. tostring(k), 2)
+                end
+            end
+            rawset(t, k, v)
+        end,
+    })
+    client._allowMockGlobal = true
     env._G = env
     env.bit = bitCompat
     env.date = os.date
@@ -207,14 +231,32 @@ local function CreateClient(cfg)
     env.ScheduleWoWDB = cfg.initialDB
     env.SlashCmdList = {}
     env.UISpecialFrames = {}
-    env.Enum = { SendAddonMessageResult = { Success = 0 } }
+    env.Enum = {
+        SendAddonMessageResult = {
+            Success = 0,
+            InvalidPrefix = 1,
+            InvalidMessage = 2,
+            AddonMessageThrottle = 3,
+            InvalidChatType = 4,
+            NotInGroup = 5,
+            TargetRequired = 6,
+            InvalidChannel = 7,
+            ChannelThrottle = 8,
+            GeneralError = 9,
+            NotInGuild = 10,
+        },
+    }
 
     env.print = function(s) client.logs[#client.logs + 1] = tostring(s) end
+    env.SendChatMessage = function(msg, chatType)
+        client.chatSent[#client.chatSent + 1] = { msg = msg, chatType = chatType }
+    end
     env.GetTime = function() return Bus.nowMono end
     env.GetServerTime = function() return Bus.nowServer end
     env.GetLocale = function() return client.locale end
-    env.GetBuildInfo = function() return "1.15.0", "16001", "Nov 2026", 16001 end
-    env.GetNormalizedRealmName = function() return "ForeverRealm" end
+    local iface = cfg.interface or 16001
+    env.GetBuildInfo = function() return "1.15.0", tostring(iface), "Nov 2026", iface end
+    env.GetNormalizedRealmName = function() return cfg.realm or "ForeverRealm" end
     env.InCombatLockdown = function() return client.inCombat end
     env.IsInGuild = function() return client.guild ~= nil end
     env.GetGuildInfo = function() return client.guild end
@@ -247,8 +289,9 @@ local function CreateClient(cfg)
         local name = Bus.guildMembers[i]
         if not name then return nil end
         local idx = Bus.guildRanks[name] or 3
+        local isOnline = (Bus.guildOnline[name] ~= false)
         -- Forever roster entries carry the realm suffix like addon message senders.
-        return name .. "-ForeverRealm", RANK_NAMES[idx + 1], idx, 60, "", "", "", "", true, 0, "WARRIOR",
+        return name .. "-ForeverRealm", RANK_NAMES[idx + 1], idx, 60, "", "", "", "", isOnline, 0, "WARRIOR",
             0, 0, false, false, 0, "Player-1-" .. name
     end
     env.GuildControlGetNumRanks = function() return #RANK_NAMES end
@@ -320,6 +363,7 @@ local function CreateClient(cfg)
     end
 
     client.env = env
+    client._allowMockGlobal = false
 
     -- Load real addon modules in exact TOC order
     local files = {
@@ -421,7 +465,10 @@ RunTest("1. Migration v0.1 -> v0.2 SavedVariables", function()
     assert(db.lastRoles == 4, "lastRoles must default to DPS (4)")
     assert(db.minimap.angle == 142, "minimap position must be preserved")
 
-    local g = db.guilds["Les Gardiens|Alliance"]
+    local g = c1.ns:GuildStore()
+    assert(c1.ns:GuildKey() == "Les Gardiens|Alliance|ForeverRealm", "GuildKey must include realm")
+    assert(db.guilds["Les Gardiens|Alliance"] == nil and db.guilds["Les Gardiens|Alliance|ForeverRealm"] == g,
+        "legacy 2-part guild key must migrate seamlessly to realm-qualified key")
     assert(type(g.events) == "table" and type(g.rsvps) == "table", "events and rsvps collections must be created")
 
     local s1 = g.slots["Arthur Pendragon@1764099900"]
@@ -1004,10 +1051,20 @@ local function InstallUIMock(c)
         function w:SetPushedTexture() end
         function w:SetDisabledTexture() end
         function w:SetVertexColor() end
-        if name then c.env[name] = w end
+        function w:SetScale(s) self._scale = s end
+        function w:GetScale() return self._scale or 1 end
+        function w:SetFocus() end
+        function w:HighlightText() end
+        function w:SetMultiLine() end
+        function w:SetShadowColor() end
+        function w:SetShadowOffset() end
+        function w:CreateMaskTexture() return MakeMockWidget("MaskTexture") end
+        function w:AddMaskTexture() end
+        if name then rawset(c.env, name, w) end
         return w
     end
 
+    c._allowMockGlobal = true
     c.env.UIParent = MakeMockWidget("Frame", "UIParent")
     c.env.Minimap = MakeMockWidget("Frame", "Minimap")
     c.env.GameTooltip = MakeMockWidget("GameTooltip", "GameTooltip")
@@ -1016,6 +1073,7 @@ local function InstallUIMock(c)
     c.env.CreateFrame = function(t, name) return MakeMockWidget(t, name) end
     c.env.GetCursorPosition = function() return 100, 100 end
     c.env.IsMouseButtonDown = function() return false end
+    c._allowMockGlobal = false
 
     for _, uiFile in ipairs({ "UI_Calendar.lua", "UI_Events.lua", "UI_Integration.lua" }) do
         LoadInEnv(uiFile, c.env)("ScheduleWoW", c.ns)
@@ -1746,7 +1804,7 @@ RunTest("15. Demo mode (sample guild, no save, no traffic, clean exit)", functio
     assert(b.ns:Slots()[real.id], "baseline sync works")
     InstallUIMock(a)
     local ns = a.ns
-    local realStore = ns.db.guilds["Les Gardiens|Alliance"]
+    local realStore = ns:GuildStore()
 
     -- Start via the slash command; the window opens on the sample guild
     a.env.SlashCmdList.SCHEDULEWOW("demo")
@@ -2016,8 +2074,10 @@ RunTest("18. Full name from roster (first-name UnitName, migration, ghost purge,
     assert(g.slots["Hotoria@12"] == nil and g.slots["Hotoria Portsall@12"], "guildmate first-name record renamed, not deleted")
     assert(g.slots["Hotoria Portsall@12"].author == "Hotoria Portsall")
     assert(g.slots["Alex@14"], "ambiguous first name (two members) is left alone")
-    -- Another guild store of the same account is migrated too (not only the current guild).
-    assert(w.ns.db.guilds["Autre Guilde|Alliance"].slots["William Grimwell@15"], "every guild store migrated")
+    -- Another guild store of the same account is NOT touched (may belong to a different alt).
+    assert(w.ns.db.guilds["Autre Guilde|Alliance"].slots["William@15"]
+        and w.ns.db.guilds["Autre Guilde|Alliance"].slots["William Grimwell@15"] == nil,
+        "other guild stores on the account must not be renamed by ResolveMe")
 
     -- Live edits are now accepted by the peer (sender == author), without any resync.
     Bus:FlushAll()
@@ -2207,17 +2267,20 @@ RunTest("21. v0.5 (multi-instance events, old-wire compat, draw over an event, s
     assert(ns.Demo:IsActive() and not UI.helpDialog:IsShown(), "demo button starts the demo")
     ns.Demo:Stop()
 
-    -- h. Modal: check several dungeons, cap, the last one can't be unchecked
+    -- h. Modal: nothing forced ("any dungeon"), several dungeons, cap, the last one can be unchecked
     UI:SelectTab(2)
     EventsUI:OpenCreateModal()
     local m = EventsUI.modal
     m.mode = "dungeon"
     m.selectedInsts = {}
     EventsUI:RefreshModalMode()
-    assert(#m.selectedInsts == 1, "a dungeon is preselected")
-    local first = m.selectedInsts[1]
+    assert(#m.selectedInsts == 0, "no dungeon is forced: 'any dungeon' by default")
+    local first = "dm"
     EventsUI:ToggleModalInstance(first)
-    assert(#m.selectedInsts == 1, "the last instance can't be unchecked")
+    assert(#m.selectedInsts == 1, "one dungeon picked")
+    EventsUI:ToggleModalInstance(first)
+    assert(#m.selectedInsts == 0, "the last instance can be unchecked (back to 'any dungeon')")
+    EventsUI:ToggleModalInstance(first)
     for _, id in ipairs({ "brd", "lbrs", "ubrs" }) do EventsUI:ToggleModalInstance(id) end
     assert(#m.selectedInsts == 4, "4 picks")
     EventsUI:ToggleModalInstance("st_f")
@@ -2230,6 +2293,24 @@ RunTest("21. v0.5 (multi-instance events, old-wire compat, draw over an event, s
     assert(saved and #ns.GetEventInstances(saved) == 3 and saved.instanceId == first, "modal saves the 3 dungeons, first pick first")
     EventsUI:OpenEditModal(saved)
     assert(#m.selectedInsts == 3 and m.mode == "dungeon", "edit modal reloads the picks")
+    m:Hide()
+
+    -- h2. "Any raid" / "any dungeon": an event without a specific instance
+    EventsUI:OpenCreateModal()
+    assert(m.mode == "raid" and #m.selectedInsts == 0 and m.instAnyBtn, "create modal defaults to 'any raid'")
+    m.dayTs = c1.ns.Theme.DayStart(Bus.nowServer + 2 * 86400)
+    EventsUI:SubmitModal()
+    local anyRaid = ns:Events()[EventsUI.selectedEventId]
+    assert(anyRaid and anyRaid.instanceId == "" and anyRaid.title == "Raid", "generic raid saved as a plain titled event (old-client compatible)")
+    assert(ns.GetGenericEventKind(anyRaid) == "raid" and ns.GetEventTitle(anyRaid) == ns.L.EVENT_TYPE_RAID, "generic raid shown in the player's language")
+    EventsUI:OpenEditModal(anyRaid)
+    assert(m.mode == "raid" and #m.selectedInsts == 0, "edit reopens a generic raid in Raid mode with 'any raid' checked")
+    m.mode = "dungeon"
+    EventsUI:RefreshModalMode()
+    EventsUI:SubmitModal()
+    local anyDung = ns:Events()[anyRaid.id]
+    assert(ns.GetGenericEventKind(anyDung) == "dungeon" and ns.GetEventMaxSize(anyDung) == 5, "generic dungeon = 5-player event")
+    assert(ns.GetEventTitle(anyDung) == ns.L.EVENT_TYPE_DUNGEON, "generic dungeon title localized")
     m:Hide()
 
     -- i. Drawing over an existing event: a drag starting on its card creates a new one;
@@ -2338,6 +2419,408 @@ RunTest("22. v0.6 (Events tab first, dungeon art behind the event detail)", func
     local custom = ns:AddEvent({ title = "Soirée", startTs = startTs, endTs = startTs + 3600 })
     EventsUI:SelectEvent(custom.id)
     assert(not art:IsShown() and not shade:IsShown(), "no art for a custom event")
+end)
+
+---------------------------------------------------------------------------
+-- TEST 23: v0.7 Adversarial Security & Wire Fuzzing
+---------------------------------------------------------------------------
+RunTest("23. v0.7 Security (fake authors, tombstone quota DoS, NaN/float wire, extraInstances relay)", function()
+    Bus:Reset()
+    local a = CreateClient({ name = "Alice Aube", class = "MAGE", level = 60 })
+    local b = CreateClient({ name = "Bruno Brume", class = "DRUID", level = 60 })
+    local c = CreateClient({ name = "Carl Coq", class = "ROGUE", level = 60 })
+    for _, cl in ipairs({ a, b, c }) do cl:FireEvent("GUILD_ROSTER_UPDATE") end
+    Bus:FlushAll()
+    local now = Bus.nowServer
+
+    -- a. Fake non-guild authors on relays must be rejected (prevents quota bypass & SV bloat)
+    a.ns.Comm:Hello(true)
+    Bus:FlushAll()
+    local fakeSlot = {
+        id = "FakeOutsider@999", author = "FakeOutsider", class = "MAGE", level = 60,
+        startTs = now + 3600, endTs = now + 7200, roles = 4, cats = 2, instances = {},
+        customText = "", rev = now, deleted = false, updatedAt = now,
+    }
+    local okFake, reasonFake = a.ns:ApplySlot(fakeSlot, "Carl Coq", true)
+    assert(not okFake, "relayed slot for non-guild author must be rejected (got " .. tostring(reasonFake) .. ")")
+    local okFakeEv = a.ns:ApplyEvent({
+        id = "FakeOutsider@998", author = "FakeOutsider", class = "MAGE", level = 60,
+        instanceId = "hyjal", title = "", startTs = now + 3600, endTs = now + 7200,
+        note = "", rev = now, deleted = false, updatedAt = now,
+    }, "Carl Coq", true)
+    assert(not okFakeEv, "relayed event for non-guild author must be rejected")
+
+    -- b. Targeted tombstone quota-poisoning DoS: attacker whispers 60 deleted events for Bruno;
+    --    relayed tombstones are capped AND Bruno's direct authentic new event still succeeds!
+    local poisoned = 0
+    for i = 1, a.ns.MAX_EVENTS_PER_AUTHOR + 10 do
+        local tomb = {
+            id = "Bruno Brume@" .. (now + i), author = "Bruno Brume", class = "DRUID", level = 60,
+            instanceId = "bd", title = "", startTs = now + 3600, endTs = now + 7200,
+            note = "", rev = now, deleted = true, updatedAt = now,
+        }
+        if a.ns:ApplyEvent(tomb, "Carl Coq", true) then poisoned = poisoned + 1 end
+    end
+    assert(poisoned <= math.floor(a.ns.MAX_EVENTS_PER_AUTHOR / 4),
+        "relayed tombstones must be capped (got " .. poisoned .. ")")
+    -- Even if Bruno hits total quota with tombstones, a direct authentic event evicts oldest tombstone
+    for i = 1, a.ns.MAX_EVENTS_PER_AUTHOR do
+        a.ns:ApplyEvent({
+            id = "Bruno Brume@" .. (now + 5000 + i), author = "Bruno Brume", class = "DRUID", level = 60,
+            instanceId = "bd", title = "", startTs = now + 3600, endTs = now + 7200,
+            note = "", rev = now + i, deleted = (i <= 5), updatedAt = now + i,
+        }, "Bruno Brume", false)
+    end
+    local realEv = {
+        id = "Bruno Brume@" .. (now + 99999), author = "Bruno Brume", class = "DRUID", level = 60,
+        instanceId = "hyjal", title = "", startTs = now + 7200, endTs = now + 10800,
+        note = "real", rev = now + 99999, deleted = false, updatedAt = now + 99999,
+    }
+    assert(a.ns:ApplyEvent(realEv, "Bruno Brume", false),
+        "direct authentic event must evict oldest tombstone instead of being blocked by quota poisoning")
+
+    -- c. NaN / inf / float / malformed Base36 / arbitrary class / whitespace title wire fuzzing
+    local nanVal = 0 / 0
+    assert(not a.ns:ValidSlot({
+        id = "Alice Aube@1", author = "Alice Aube", rev = now, startTs = now + 3600, endTs = now + 7200,
+        roles = nanVal, cats = 2, level = 60,
+    }), "NaN roles must fail ValidSlot")
+    assert(not a.ns:ValidSlot({
+        id = "Alice Aube@2", author = "Alice Aube", rev = now, startTs = now + 3600, endTs = now + 7200,
+        roles = 1.5, cats = 2, level = 59.9,
+    }), "float roles/level must fail ValidSlot")
+    assert(not a.ns:ValidEvent({
+        id = "Alice Aube@3", author = "Alice Aube", rev = now, startTs = now + 3600, endTs = now + 7200,
+        instanceId = "", title = "   \t  ", level = 60,
+    }), "whitespace-only custom title must fail ValidEvent")
+    -- Wire-level fuzz frames via OnMessage
+    local badFrames = {
+        "2L~Bruno Brume^1^1^WA^nan^zz^zz^nan^nan^^ok^0^0",
+        "2L~Bruno Brume^1^1^WA^59.9^zz^zz^1.5^2^^ok^0^0",
+        "2L~Bruno Brume^-1^1^WA^60^zz^zz^1^2^^ok^0^0",
+        "2V~Bruno Brume^1^1^WA^nan^bd^^zz^zz^^0^0^",
+        "2E~junk",
+        "2LnoTilde",
+    }
+    local beforeSlots = 0
+    for _ in pairs(a.ns:Slots()) do beforeSlots = beforeSlots + 1 end
+    for _, msg in ipairs(badFrames) do
+        a.ns.Comm:OnMessage("SchedWoW", msg, "GUILD", "Bruno Brume-ForeverRealm")
+    end
+    local afterSlots = 0
+    for _ in pairs(a.ns:Slots()) do afterSlots = afterSlots + 1 end
+    assert(afterSlots == beforeSlots, "all fuzzed wire frames must be rejected cleanly")
+
+    -- Arbitrary class string stripped by NormalizeClassToken
+    assert(a.ns.NormalizeClassToken("HUGE_BOGUS_CLASS_STRING") == "", "unknown class stripped")
+    assert(a.ns.NormalizeClassToken("priest") == "PRIEST", "valid class uppercased")
+
+    -- d. Same-rev extraInstances relay injection must be rejected against direct authentic events
+    local directEv = a.ns:AddEvent({ instanceId = "brd", startTs = now + 7200, endTs = now + 10800 })
+    Bus:FlushAll()
+    local tampered = {
+        id = directEv.id, author = "Alice Aube", class = "MAGE", level = 60,
+        instanceId = "brd", extraInstances = { "lbrs", "ubrs" }, title = "",
+        startTs = directEv.startTs, endTs = directEv.endTs, note = "",
+        rev = directEv.rev, deleted = false, updatedAt = directEv.rev,
+    }
+    assert(not a.ns:ApplyEvent(tampered, "Carl Coq", true),
+        "relay must not inject extraInstances into author's own direct event")
+    assert(#a.ns:Events()[directEv.id].extraInstances == 0, "author's direct event remains unmodified")
+    assert(not b.ns:ApplyEvent(tampered, "Carl Coq", true),
+        "relay must not inject extraInstances into a direct event on peers either")
+    assert(#b.ns:Events()[directEv.id].extraInstances == 0, "peer's direct event remains unmodified")
+end)
+
+---------------------------------------------------------------------------
+-- TEST 24: v0.7 Sync Protocol Reliability, Lifecycle & Non-Forever
+---------------------------------------------------------------------------
+RunTest("24. v0.7 Sync (2D digest blind-spot fix, combat SYNC_WINDOW, priority queue, guild switch, version parity)", function()
+    Bus:Reset()
+    local a = CreateClient({ name = "Alice Aube", class = "MAGE", level = 60 })
+    local b = CreateClient({ name = "Bruno Brume", class = "DRUID", level = 60 })
+    for _, cl in ipairs({ a, b }) do cl:FireEvent("GUILD_ROSTER_UPDATE") end
+    Bus:FlushAll()
+    local now = Bus.nowServer
+
+    -- a. 2D digest fixes the (maxRev, count) blind spot!
+    --    Alice creates slot 1 (rev R1) and slot 2 (rev R2). Both sync to Bruno.
+    local s1 = a.ns:AddMySlot(now + 3600, now + 7200, { roles = 4, cats = 2 })
+    Bus:FlushAll()
+    local s2 = a.ns:AddMySlot(now + 86400, now + 90000, { roles = 4, cats = 2 })
+    Bus:FlushAll()
+    assert(b.ns:Slots()[s1.id] and b.ns:Slots()[s2.id], "both slots synced initially")
+
+    -- Simulate Bruno missing an edit to s1 while already holding newer s2 (same count=2, same maxRev after s2 edit!)
+    b.online = false
+    a.ns:UpdateMySlot(s1.id, { roles = 1, cats = 2, customText = "EditedS1" }) -- rev R3
+    Bus:FlushAll()
+    b.online = true
+    a.ns:UpdateMySlot(s2.id, { roles = 4, cats = 2, customText = "EditedS2" }) -- rev R4 (reaches Bruno!)
+    Bus:FlushAll()
+    -- Both A and B now have sCnt=2 and sRev=R4, yet Bruno still has the old s1!
+    assert(b.ns:Slots()[s1.id].customText ~= "EditedS1", "precondition: Bruno missed s1 edit while matching (maxRev, cnt)")
+    -- Trigger sync: 2D digest mismatch MUST detect and repair s1!
+    Bus:Advance(35)
+    b.ns.Comm:Hello(true)
+    Bus:FlushAll()
+    assert(b.ns:Slots()[s1.id].customText == "EditedS1", "2D digest must repair missed older edit despite equal (maxRev, cnt)")
+
+    -- b. Combat-safe SYNC_WINDOW: Hello() during 90s combat still accepts replies after combat ends!
+    a.inCombat = true
+    local s3 = b.ns:AddMySlot(now + 172800, now + 176400, { roles = 2, cats = 2 })
+    Bus:FlushAll()
+    -- Alice's store drops s3 locally and requests sync while in combat
+    a.ns:Slots()[s3.id] = nil
+    Bus:Advance(35)
+    a.ns.Comm:Hello(true)
+    -- Stay in combat for 90s (> 60s SYNC_WINDOW!)
+    Bus:Advance(90)
+    assert(a.ns.Comm:QueueSize() > 0, "frames stay queued during combat")
+    a.inCombat = false
+    Bus:FlushAll()
+    assert(a.ns:Slots()[s3.id] ~= nil, "SYNC_WINDOW armed on 2E transmit allows catch-up even after >60s combat")
+
+    -- c. Priority queue: live GUILD broadcast drains ahead of queued WHISPER frames
+    a.inCombat = true
+    a.ns.Comm:Reconcile("Bruno Brume", {}, false) -- queues WHISPER dump frames
+    local sLive = a.ns:AddMySlot(now + 259200, now + 262800, { roles = 4, cats = 2 }) -- queues GUILD 2L
+    local idxBefore = #Bus.allSentPackets
+    a.inCombat = false
+    a.ns.Comm:Pump() -- single pump tick!
+    assert(Bus.allSentPackets[idxBefore + 1] and Bus.allSentPackets[idxBefore + 1].channel == "GUILD",
+        "live GUILD broadcast must jump ahead of queued WHISPER sync frames")
+    Bus:FlushAll()
+    assert(b.ns:Slots()[sLive.id] ~= nil, "live slot delivered")
+
+    -- d. PLAYER_GUILD_UPDATE clears cached roster immediately
+    assert(a.ns:IsGuildMember("Bruno Brume"), "Bruno in roster before guild change")
+    a:FireEvent("PLAYER_GUILD_UPDATE", "player")
+    assert(not a.ns:IsGuildMember("Bruno Brume"), "roster wiped immediately on PLAYER_GUILD_UPDATE")
+    a:FireEvent("GUILD_ROSTER_UPDATE")
+
+    -- e. Permanent SendAddonMessage error drops immediately without 5 retries
+    local attempts = 0
+    local origSend = a.env.C_ChatInfo.SendAddonMessage
+    a.env.C_ChatInfo.SendAddonMessage = function()
+        attempts = attempts + 1
+        return a.env.Enum.SendAddonMessageResult.InvalidMessage
+    end
+    a.ns.Comm:BroadcastSlots({ sLive })
+    a.ns.Comm:Pump()
+    assert(attempts == 1 and a.ns.Comm:QueueSize() == 0, "permanent send error must drop immediately without retries")
+    a.env.C_ChatInfo.SendAddonMessage = origSend
+
+    -- f. Offline peer whispers are skipped cleanly (no chat error spam)
+    Bus.guildOnline["Bruno Brume"] = false
+    a:FireEvent("GUILD_ROSTER_UPDATE")
+    assert(a.ns:IsPlayerOnline("Bruno Brume") == false, "offline status tracked from guild roster")
+    local pkBefore = #Bus.allSentPackets
+    a.ns.Comm:SendSummary("WHISPER", "Bruno Brume")
+    Bus:FlushAll()
+    local sentToOffline = 0
+    for i = pkBefore + 1, #Bus.allSentPackets do
+        if Bus.allSentPackets[i].target == "Bruno Brume" then sentToOffline = sentToOffline + 1 end
+    end
+    assert(sentToOffline == 0, "whispers to known-offline guildmates must be dropped cleanly")
+    Bus.guildOnline["Bruno Brume"] = true
+    a:FireEvent("GUILD_ROSTER_UPDATE")
+
+    -- g. Non-Forever client preserves Name-Realm normalization & TOC/Core version parity
+    local retail = CreateClient({ name = "Thrall", realm = "Hyjal", interface = 110002 })
+    assert(not retail.ns.IS_FOREVER, "non-Forever interface sets IS_FOREVER=false")
+    assert(retail.ns.Normalize("Jaina") == "Jaina-Hyjal", "non-Forever appends realm")
+    assert(retail.ns.Normalize("Jaina-Dalaran") == "Jaina-Dalaran", "non-Forever preserves cross-realm")
+    local toc = ReadAll("ScheduleWoW.toc")
+    local tocVer = toc:match("## Version:%s*(%S+)")
+    assert(tocVer == a.ns.VERSION, "ScheduleWoW.toc version (" .. tostring(tocVer) .. ") must match Core.lua ns.VERSION (" .. tostring(a.ns.VERSION) .. ")")
+end)
+
+---------------------------------------------------------------------------
+-- TEST 25: v0.7 Gameplay (5p dungeon cap, offline skip), Sharing, Smart Heatmap & UI Polish
+---------------------------------------------------------------------------
+RunTest("25. v0.7 Gameplay, Sharing (/g & Discord), Smart Heatmap (5p/10p/20p) & UI Polish", function()
+    Bus:Reset()
+    local c1 = CreateClient({ name = "Arthur Pendragon", class = "WARRIOR", level = 60, locale = "enUS" })
+    local c2 = CreateClient({ name = "Claire Lumiere", class = "PRIEST", level = 60, locale = "frFR" })
+    Bus.guildMembers = { "Arthur Pendragon", "Claire Lumiere", "Tank Un", "Heal Deux", "Dps Trois", "Dps Quatre", "Dps Cinq", "Offline Six" }
+    Bus.guildOnline["Offline Six"] = false
+    for _, cl in ipairs({ c1, c2 }) do cl:FireEvent("GUILD_ROSTER_UPDATE") end
+    Bus:FlushAll()
+    local ns = c1.ns
+    local now = Bus.nowServer
+
+    -- a. 5-player dungeon with 6+ signed-up players caps invites at 5 and NEVER converts to raid!
+    local dung = ns:AddEvent({ instanceId = "bmh", startTs = now + 3600, endTs = now + 7200, note = "Fast run" })
+    ns:SetMyRSVP(dung.id, "yes", 1)
+    for idx, pname in ipairs({ "Claire Lumiere", "Tank Un", "Heal Deux", "Dps Trois", "Dps Quatre", "Dps Cinq", "Offline Six" }) do
+        ns:ApplyRSVP({
+            id = dung.id .. "|" .. pname, eventId = dung.id, player = pname, class = "MAGE", level = 60,
+            status = "yes", roles = 4, rev = now + idx, deleted = false, updatedAt = now + idx,
+        }, pname, false)
+    end
+    local queued = ns.GroupInvite:InviteEventPresent(dung.id)
+    assert(queued == 4, "5-player dungeon while solo must invite at most 4 others (got " .. queued .. ")")
+    assert(not ns.GroupInvite.needRaid, "5-player dungeon must NEVER trigger raid conversion")
+    for _ = 1, 15 do Bus:Advance(0.4) end
+    assert(#c1.invitesSent == 4 and c1.raidConversions == 0, "4 invites sent, 0 raid conversions")
+    for _, invName in ipairs(c1.invitesSent) do
+        assert(invName ~= "Offline Six", "known-offline player must not be invited")
+    end
+
+    -- b. Guild announcement (/g) & Discord export (<t:ts:F>)
+    local gLine = ns.FormatGuildAnnouncement(dung)
+    assert(gLine:find("Blackmaw Hold", 1, true) and gLine:find("/5", 1, true) and #gLine <= 250, "guild announcement format")
+    assert(ns.AnnounceEventInGuild(dung.id) and #c1.chatSent == 1 and c1.chatSent[1].chatType == "GUILD", "announced in GUILD")
+    local disc = ns.FormatDiscordExport(dung)
+    assert(disc:find("<t:" .. dung.startTs .. ":F>", 1, true) and disc:find("Fast run", 1, true), "Discord native Unix timestamp & note")
+
+    -- c. Smart CanFormGroup (5p / 10p / 20p) & short instance titles
+    local T, H, D = ns.ROLE_TANK, ns.ROLE_HEAL, ns.ROLE_DPS
+    assert(ns.Theme.CanFormGroup({ T, H, D, D, D }, 5), "5p full group")
+    assert(not ns.Theme.CanFormGroup({ T, H, D, D, D }, 10), "5 players cannot fill 10p raid")
+    assert(ns.Theme.CanFormGroup({ T, T, H, H, D, D, D, D, D, D }, 10), "10p full raid (2T/2H/6D)")
+    assert(ns.GetEventShortTitle(dung) == "BMH", "short title for narrow multi-lane cards")
+
+    -- d. UI Polish checks: Demo badge, past-day click, last-role guard, Discord modal, minimap toggle, searchable picker
+    InstallUIMock(c1)
+    ns.db.helpSeen = true
+    local UI, EventsUI, Theme = ns.UI, ns.EventsUI, ns.Theme
+    UI:Toggle()
+    assert(UI.demoBanner and not UI.demoBanner:IsShown(), "demo banner hidden outside demo")
+    ns.Demo:Start()
+    assert(UI.demoBanner:IsShown(), "demo banner visible during demo")
+    assert(not ns.AnnounceEventInGuild(dung.id), "guild announce blocked during demo")
+    ns.Demo:Stop()
+    assert(not UI.demoBanner:IsShown(), "demo banner hidden after demo exit")
+
+    -- Check-in last role uncheck guard
+    UI:SelectTab(2)
+    EventsUI:SelectEvent(dung.id)
+    local tankCb = EventsUI.rsvpRoleChecks[1]
+    tankCb:SetChecked(false)
+    EventsUI:OnCheckinRoleToggled(tankCb)
+    assert(tankCb:GetChecked(), "unchecking last role while signed up snaps back to checked")
+
+    -- Discord copy modal opens with timestamp text
+    EventsUI:OpenDiscordExport(dung)
+    assert(EventsUI.discordDialog and EventsUI.discordDialog:IsShown(), "Discord copy dialog opens")
+    assert(EventsUI.discordDialog.editBox:GetText():find("<t:" .. dung.startTs .. ":F>", 1, true), "Discord box populated")
+    EventsUI.discordDialog:Hide()
+
+    -- Availability tab: event markers, smart filter state, Slot Editor search & My level filter
+    UI:SelectTab(1)
+    assert(UI.grid.eventMarkerPool.used >= 1, "scheduled event marker rendered on Availability grid")
+    UI:OpenQuickNewSlot()
+    assert(UI.editor and UI.editor:IsShown(), "+ Add Slot opens Slot Editor")
+    UI.editor.instSearch:SetText("bmh")
+    UI.editor.instSearch._scripts.OnTextChanged(UI.editor.instSearch)
+    assert(UI.editor.instCheckPool.used == 2, "search 'bmh' filters to Any/All + Blackmaw Hold (got " .. UI.editor.instCheckPool.used .. ")")
+    UI.editor:Hide()
+
+    -- Minimap toggle slash command
+    ns.Integration:Init()
+    assert(not ns.db.minimap.hide, "minimap visible by default")
+    c1.env.SlashCmdList.SCHEDULEWOW("minimap")
+    assert(ns.db.minimap.hide == true, "/sw minimap hides minimap button")
+    c1.env.SlashCmdList.SCHEDULEWOW("minimap")
+    assert(ns.db.minimap.hide == false, "/sw minimap restores minimap button")
+end)
+
+---------------------------------------------------------------------------
+-- TEST 26: v0.7 review fixes
+---------------------------------------------------------------------------
+RunTest("26. v0.7 Review fixes (relay-only author cap, transient send errors, /g bytes & cooldown, Discord mentions, orphan grace, guild realm)", function()
+    Bus:Reset()
+    local a = CreateClient({ name = "Alice Aube", class = "MAGE", level = 60, locale = "enUS" })
+    local b = CreateClient({ name = "Bruno Brume", class = "DRUID", level = 60 })
+    local c = CreateClient({ name = "Carl Coq", class = "ROGUE", level = 60 })
+    for _, cl in ipairs({ a, b, c }) do cl:FireEvent("GUILD_ROSTER_UPDATE") end
+    Bus:FlushAll()
+    local ns = a.ns
+    local now = Bus.nowServer
+
+    local function Slot(author, cid)
+        return {
+            id = author .. "@" .. cid, author = author, class = "MAGE", level = 60,
+            startTs = now + 3600, endTs = now + 7200, roles = 4, cats = 2, instances = {},
+            customText = "", rev = now, deleted = false, updatedAt = now,
+        }
+    end
+
+    -- a. The guild-wide author cap only limits RELAYED records: a member's own broadcast always lands.
+    ns:AddMySlot(now + 3600, now + 7200, { roles = 4, cats = 2 })
+    local savedCap = ns.MAX_GUILD_AUTHORS
+    ns.MAX_GUILD_AUTHORS = 1
+    local okDirect, whyDirect = ns:ApplySlot(Slot("Bruno Brume", "901"), "Bruno Brume", false)
+    assert(okDirect, "direct record must bypass the relayed author cap (got " .. tostring(whyDirect) .. ")")
+    local okRelay, whyRelay = ns:ApplySlot(Slot("Carl Coq", "902"), "Bruno Brume", true)
+    assert(not okRelay and whyRelay == "guild author limit reached", "relayed new author over cap rejected (got " .. tostring(whyRelay) .. ")")
+    ns.MAX_GUILD_AUTHORS = savedCap
+    assert(ns.MAX_GUILD_AUTHORS >= 1000, "relayed author cap covers a full 1000-member guild")
+
+    -- b. Unknown / transient send results keep bounded retries instead of being dropped at once.
+    Bus:FlushAll()
+    local attempts = 0
+    local origSend = a.env.C_ChatInfo.SendAddonMessage
+    local E = a.env.Enum.SendAddonMessageResult
+    E.AddOnMessageLockdown = 11 -- enum value not in the permanent list (encounter lockdown on newer clients)
+    a.env.C_ChatInfo.SendAddonMessage = function()
+        attempts = attempts + 1
+        return E.AddOnMessageLockdown
+    end
+    ns.Comm:BroadcastSlots({ Slot("Alice Aube", "903") })
+    for _ = 1, 8 do
+        Bus:Advance(1.5)
+        ns.Comm:Pump()
+    end
+    a.env.C_ChatInfo.SendAddonMessage = origSend
+    assert(attempts >= 2, "transient/unknown send error must be retried (attempts=" .. attempts .. ")")
+    assert(ns.Comm:QueueSize() == 0, "retries stay bounded by MAX_TRIES")
+
+    -- c. Guild announcement: byte-safe truncation on UTF-8 boundaries + anti double-click cooldown.
+    local cut = ns.TruncateBytesUTF8(string.rep("\195\169", 200), 245)
+    assert(#cut <= 245 and #cut % 2 == 0, "byte truncation never splits a 2-byte codepoint (len " .. #cut .. ")")
+    assert(ns.TruncateBytesUTF8("short", 245) == "short", "short strings untouched")
+    local ev = ns:AddEvent({ title = "Raid night", startTs = now + 7200, endTs = now + 10800, note = "@everyone bring flasks @here" })
+    assert(ev, "custom event created")
+    assert(#ns.FormatGuildAnnouncement(ev) <= 245, "announcement fits the chat byte cap")
+    local sentBefore = #a.chatSent
+    assert(ns.AnnounceEventInGuild(ev.id), "first announcement sent")
+    assert(not ns.AnnounceEventInGuild(ev.id), "immediate second announcement blocked by cooldown")
+    assert(#a.chatSent == sentBefore + 1, "only one guild message sent")
+    Bus:Advance(11)
+    assert(ns.AnnounceEventInGuild(ev.id), "announcement allowed again after cooldown")
+
+    -- d. Discord export never pings (@everyone / @here neutralized with a zero-width space).
+    local disc = ns.FormatDiscordExport(ev)
+    assert(not disc:find("@everyone", 1, true) and not disc:find("@here", 1, true), "Discord mentions neutralized")
+    assert(disc:find("bring flasks", 1, true), "note text still exported")
+
+    -- e. Orphan check-in grace counts from local receipt, not from its (older) updatedAt.
+    local orphanEvId = "Bruno Brume@9099"
+    local oldTs = now - 3600
+    local okRv, whyRv = ns:ApplyRSVP({
+        id = orphanEvId .. "|Carl Coq", eventId = orphanEvId, player = "Carl Coq", class = "ROGUE", level = 60,
+        status = "yes", roles = 4, rev = oldTs, deleted = false, updatedAt = oldTs,
+    }, "Carl Coq", false)
+    assert(okRv, "orphan check-in applied (got " .. tostring(whyRv) .. ")")
+    ns:Prune()
+    assert(ns:RSVPs()[orphanEvId .. "|Carl Coq"], "freshly received orphan kept during grace even if updatedAt is old")
+    Bus:Advance(121)
+    ns:Prune()
+    assert(ns:RSVPs()[orphanEvId .. "|Carl Coq"] == nil, "orphan purged once the 120 s grace has elapsed")
+
+    -- f. Guild key uses the guild's home realm when it differs from the character's realm.
+    local origInfo = a.env.GetGuildInfo
+    a.env.GetGuildInfo = function() return "Les Gardiens", "Membre", 3, "Other Realm" end
+    local key = ns:GuildKey()
+    a.env.GetGuildInfo = origInfo
+    assert(key and key:sub(-11) == "|OtherRealm", "guild realm normalized into GuildKey (got " .. tostring(key) .. ")")
+    assert(ns:GuildKey():sub(-13) == "|ForeverRealm", "same-realm guild keeps the player's realm")
+
+    -- g. Distinct short tags for Deadmines vs Dire Maul on narrow cards.
+    assert(ns.Instances:GetShortName("dm") ~= ns.Instances:GetShortName("dml"), "DM and Dire Maul short tags differ")
 end)
 
 ---------------------------------------------------------------------------

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.1
+
+- **Fixed chat spam:** the "X entries in your name were received via ..." message no longer shows up in chat after every sync (another PC, reinstall, guildmates resending your own entries). It now only appears with `/sw debug` on. Your entries are still restored from guildmates as before.
+
 ## 0.7.0
 
 - **Security & sync hardening:**

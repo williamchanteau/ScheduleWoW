@@ -1296,26 +1296,35 @@ RunTest("11. Relay Forgery Hardening (rev cap, owner reclaim, own-record notice)
     Bus:FlushAll()
     assert(b.ns:Events()[ev.id].title == "Vraie sortie", "owner's edit must override the forgery on peers")
 
-    -- (d) Own records coming back through a relay (other PC / reinstall) are restored and reported once
-    a.ns:Events()[ev.id] = nil
-    for k in pairs(a.logs) do a.logs[k] = nil end
-    for k in pairs(b.logs) do b.logs[k] = nil end
-    a.ns.Comm:Hello(true)
-    Bus:FlushAll()
-    for _ = 1, 4 do Bus:Advance(1) end
-    local restored = a.ns:Events()[ev.id]
-    assert(restored and restored.title == "Vraie sortie", "own event must be restored from a guildmate relay")
+    -- (d) Own records coming back through a relay (other PC / reinstall) are restored;
+    -- the notice only shows with /sw debug, exactly once, and never for others' records.
     local expected = string.format(a.ns.L.RELAYED_OWN_RECORDS, 1, "Bruno Brume")
-    local hits = 0
-    for _, line in ipairs(a.logs) do
-        if line:find(expected, 1, true) then hits = hits + 1 end
-    end
-    assert(hits == 1, "own relayed records must be reported exactly once (got " .. hits .. ")")
     local frag = a.ns.L.RELAYED_OWN_RECORDS:match("^%%d (.-) %%s")
     assert(frag, "notice format must start with a count")
-    for _, line in ipairs(b.logs) do
-        assert(not line:find(frag, 1, true), "relays of others' records must not notify: " .. line)
+    local function RestoreAndCount(debugOn)
+        a.ns.db.debug = debugOn
+        a.ns:Events()[ev.id] = nil
+        for k in pairs(a.logs) do a.logs[k] = nil end
+        for k in pairs(b.logs) do b.logs[k] = nil end
+        a.ns.Comm:Hello(true)
+        Bus:FlushAll()
+        for _ = 1, 4 do Bus:Advance(1) end
+        local restored = a.ns:Events()[ev.id]
+        assert(restored and restored.title == "Vraie sortie", "own event must be restored from a guildmate relay")
+        for _, line in ipairs(b.logs) do
+            assert(not line:find(frag, 1, true), "relays of others' records must not notify: " .. line)
+        end
+        local hits = 0
+        for _, line in ipairs(a.logs) do
+            if line:find(expected, 1, true) then hits = hits + 1 end
+        end
+        return hits
     end
+    local quiet = RestoreAndCount(false)
+    assert(quiet == 0, "own relayed records must stay silent without /sw debug (got " .. quiet .. ")")
+    local loud = RestoreAndCount(true)
+    a.ns.db.debug = false
+    assert(loud == 1, "own relayed records must be reported exactly once with /sw debug (got " .. loud .. ")")
 end)
 
 RunTest("12. Relay Trust Setting (guild / rank / none, direct always accepted, slash)", function()

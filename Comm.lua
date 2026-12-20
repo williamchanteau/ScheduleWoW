@@ -779,17 +779,17 @@ local function IsRelayAllowed(channel, sender)
 end
 
 -- Relayed records in the player's own name are kept (edits from another PC, reinstall
--- recovery) but surfaced, so a forgery made by a third party gets noticed and fixed.
+-- recovery); /sw debug surfaces them so a forgery made by a third party can be spotted.
 local ownRelayCounts = {}
 local function NoteOwnRelayed(sender, count)
-    if count <= 0 then return end
+    if count <= 0 or not ns.IsDebug() then return end
     local pending = ownRelayCounts[sender]
     ownRelayCounts[sender] = (pending or 0) + count
     if pending then return end
     local function Flush()
         local n = ownRelayCounts[sender]
         ownRelayCounts[sender] = nil
-        if n and n > 0 then ns.Print(string.format(ns.L.RELAYED_OWN_RECORDS, n, sender)) end
+        if n and n > 0 then ns.Debug(ns.L.RELAYED_OWN_RECORDS, n, sender) end
     end
     if C_Timer and C_Timer.After then C_Timer.After(2, Flush) else Flush() end
 end

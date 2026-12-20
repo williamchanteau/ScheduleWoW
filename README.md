@@ -5,7 +5,7 @@
 <p align="center">
   <b>Guild availability planner and event sign-ups for World of Warcraft: Forever.</b><br>
   <a href="https://www.curseforge.com/wow/addons/schedulewow"><img src="https://img.shields.io/badge/CurseForge-ScheduleWoW-F16436?logo=curseforge&logoColor=white" alt="CurseForge"></a>
-  <a href="../../releases/latest"><img src="https://img.shields.io/badge/version-0.7.0-2f6fb5" alt="Version 0.7.0"></a>
+  <a href="../../releases/latest"><img src="https://img.shields.io/badge/version-0.7.1-2f6fb5" alt="Version 0.7.1"></a>
 </p>
 
 Stop asking "who's on tonight?" in guild chat. Everyone paints the hours they can play on a shared week grid, so you see at a glance when a full group is around. Organizers post a dungeon, a raid or any custom event, guildmates sign up with their role, and the organizer invites everyone in one click.

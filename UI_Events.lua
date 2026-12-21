@@ -737,6 +737,7 @@ function EventsUI:CommitCheckin(status)
         return
     end
     if ns:SetMyRSVP(self.selectedEventId, status, roles) then
+        self.draftRoles = nil
         Theme.Flash(self.statusBtns[status] and self.statusBtns[status].flash, 0.5)
         self.ui:Notify(string.format(L.CHECKIN_SAVED, StatusText(status)), "success")
     end
@@ -745,9 +746,8 @@ end
 function EventsUI:OnCheckinRoleToggled(clickedCb)
     if not self.selectedEventId then return end
     local my = ns:GetEventRoster(self.selectedEventId).myRsvp
-    if not my then return end
     local roles = self:GetCheckedRoles()
-    if my.status == "yes" or my.status == "maybe" then
+    if my and (my.status == "yes" or my.status == "maybe") then
         if roles == 0 then
             -- Never let UI checkboxes desync from an active sign-up that requires >= 1 role.
             if clickedCb then clickedCb:SetChecked(true) end
@@ -756,6 +756,9 @@ function EventsUI:OnCheckinRoleToggled(clickedCb)
             return
         end
         ns:SetMyRSVP(self.selectedEventId, my.status, roles)
+    else
+        -- Not signed up yet: remember the ticks, or the next refresh would undo them.
+        self.draftRoles = { eventId = self.selectedEventId, mask = roles }
     end
 end
 
@@ -1006,6 +1009,10 @@ function EventsUI:RenderEventDetail(ev)
     self.myStatusLabel:SetText(StatusText(myStatus))
 
     local rolesToShow = (my and my.roles and my.roles > 0) and my.roles or (ns.db.lastRoles or ns.ROLE_DPS)
+    local draft = self.draftRoles
+    if draft and draft.eventId == ev.id and myStatus ~= "yes" and myStatus ~= "maybe" then
+        rolesToShow = draft.mask
+    end
     for _, cb in ipairs(self.rsvpRoleChecks) do
         cb:SetChecked(ns.HasBit(rolesToShow, cb.bit))
     end

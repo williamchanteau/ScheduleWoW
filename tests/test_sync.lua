@@ -189,6 +189,7 @@ local function CreateClient(cfg)
         groupMembers = {},
         invitesSent = {},
         chatSent = {},
+        sounds = {},
         raidConversions = 0,
         logs = {},
         tickers = {},
@@ -249,8 +250,11 @@ local function CreateClient(cfg)
 
     env.print = function(s) client.logs[#client.logs + 1] = tostring(s) end
     env.SendChatMessage = function(msg, chatType)
+        -- Like the real client: a lone pipe is an invalid escape sequence ("||" is a literal one).
+        assert(not msg:gsub("||", ""):find("|", 1, true), "Invalid escape code in chat message: " .. msg)
         client.chatSent[#client.chatSent + 1] = { msg = msg, chatType = chatType }
     end
+    env.PlaySound = function(id) client.sounds[#client.sounds + 1] = id end
     env.GetTime = function() return Bus.nowMono end
     env.GetServerTime = function() return Bus.nowServer end
     env.GetLocale = function() return client.locale end
@@ -279,7 +283,7 @@ local function CreateClient(cfg)
         if not client.inGroup and not client.inRaid then return 0 end
         return 1 + #client.groupMembers
     end
-    env.GetNumGuildMembers = function() return #Bus.guildMembers end
+    env.GetNumGuildMembers = function() return client.guild and #Bus.guildMembers or 0 end
     local RANK_NAMES = { "Maître", "Officier", "Vétéran", "Membre", "Recrue" }
     env.UnitGUID = function(unit)
         if unit == "player" then return "Player-1-" .. client.name end
@@ -2030,18 +2034,18 @@ end)
 RunTest("18. Full name from roster (first-name UnitName, migration, ghost purge, live sync)", function()
     Bus:Reset()
     local now = Bus.nowServer
-    -- SavedVariables written by v0.4.1: my records under "William", a guildmate's relayed
-    -- records under "Hotoria", plus a check-in by that guildmate on my event.
+    -- SavedVariables written by v0.4.1: my records under "Robin", a guildmate's relayed
+    -- records under "Nadia", plus a check-in by that guildmate on my event.
     local key = "Les Gardiens|Alliance"
     local db = {
         schemaVersion = 2,
         guilds = {
             [key] = {
                 slots = {
-                    ["William@11"] = { id = "William@11", author = "William", rev = now - 100,
+                    ["Robin@11"] = { id = "Robin@11", author = "Robin", rev = now - 100,
                         startTs = now + 3600, endTs = now + 7200, roles = 4, cats = 2, instances = {},
                         customText = "", deleted = false, class = "WARRIOR", level = 15 },
-                    ["Hotoria@12"] = { id = "Hotoria@12", author = "Hotoria", rev = now - 90,
+                    ["Nadia@12"] = { id = "Nadia@12", author = "Nadia", rev = now - 90,
                         startTs = now + 3600, endTs = now + 7200, roles = 2, cats = 2, instances = {},
                         customText = "", deleted = false, class = "PRIEST", level = 15 },
                     ["Alex@14"] = { id = "Alex@14", author = "Alex", rev = now - 90,
@@ -2049,43 +2053,43 @@ RunTest("18. Full name from roster (first-name UnitName, migration, ghost purge,
                         customText = "", deleted = false, class = "MAGE", level = 15 },
                 },
                 events = {
-                    ["William@13"] = { id = "William@13", author = "William", rev = now - 80,
+                    ["Robin@13"] = { id = "Robin@13", author = "Robin", rev = now - 80,
                         startTs = now + 86400, endTs = now + 90000, instanceId = "", title = "Raid",
                         note = "", deleted = false, class = "WARRIOR", level = 15 },
                 },
                 rsvps = {
-                    ["William@13|Hotoria Portsall"] = { id = "William@13|Hotoria Portsall",
-                        eventId = "William@13", player = "Hotoria Portsall", status = "yes", roles = 2,
+                    ["Robin@13|Nadia Brume"] = { id = "Robin@13|Nadia Brume",
+                        eventId = "Robin@13", player = "Nadia Brume", status = "yes", roles = 2,
                         rev = now - 70, deleted = false, class = "PRIEST", level = 15 },
-                    ["William@13|William"] = { id = "William@13|William", eventId = "William@13",
-                        player = "William", status = "yes", roles = 4, rev = now - 60, deleted = false },
+                    ["Robin@13|Robin"] = { id = "Robin@13|Robin", eventId = "Robin@13",
+                        player = "Robin", status = "yes", roles = 4, rev = now - 60, deleted = false },
                 },
             },
         },
     }
     db.guilds["Autre Guilde|Alliance"] = { events = {}, rsvps = {}, slots = {
-        ["William@15"] = { id = "William@15", author = "William", rev = now - 50, startTs = now + 3600,
+        ["Robin@15"] = { id = "Robin@15", author = "Robin", rev = now - 50, startTs = now + 3600,
             endTs = now + 7200, roles = 4, cats = 2, instances = {}, customText = "", deleted = false },
     } }
-    Bus.guildMembers = { "Hotoria Portsall", "Alex Un", "Alex Deux" }
-    local w = CreateClient({ name = "William Grimwell", initialDB = db })
-    local h = CreateClient({ name = "Hotoria Portsall", class = "PRIEST" })
+    Bus.guildMembers = { "Nadia Brume", "Alex Un", "Alex Deux" }
+    local w = CreateClient({ name = "Robin Valfort", initialDB = db })
+    local h = CreateClient({ name = "Nadia Brume", class = "PRIEST" })
     for _, c in ipairs({ w, h }) do c:FireEvent("GUILD_ROSTER_UPDATE") end
 
-    assert(w.ns.me == "William Grimwell" and w.ns.meResolved, "ns.me is the full name from the roster")
-    assert(h.ns.me == "Hotoria Portsall", "every client resolves its full name")
+    assert(w.ns.me == "Robin Valfort" and w.ns.meResolved, "ns.me is the full name from the roster")
+    assert(h.ns.me == "Nadia Brume", "every client resolves its full name")
     local g = w.ns:GuildStore()
-    assert(g.slots["William@11"] == nil and g.slots["William Grimwell@11"], "own slot renamed")
-    assert(g.slots["William Grimwell@11"].author == "William Grimwell", "own slot author renamed")
-    assert(g.events["William Grimwell@13"] and g.events["William@13"] == nil, "own event renamed")
-    assert(g.rsvps["William Grimwell@13|Hotoria Portsall"], "guildmate check-in follows the renamed event")
-    assert(g.rsvps["William Grimwell@13|William Grimwell"], "own check-in renamed")
-    assert(g.slots["Hotoria@12"] == nil and g.slots["Hotoria Portsall@12"], "guildmate first-name record renamed, not deleted")
-    assert(g.slots["Hotoria Portsall@12"].author == "Hotoria Portsall")
+    assert(g.slots["Robin@11"] == nil and g.slots["Robin Valfort@11"], "own slot renamed")
+    assert(g.slots["Robin Valfort@11"].author == "Robin Valfort", "own slot author renamed")
+    assert(g.events["Robin Valfort@13"] and g.events["Robin@13"] == nil, "own event renamed")
+    assert(g.rsvps["Robin Valfort@13|Nadia Brume"], "guildmate check-in follows the renamed event")
+    assert(g.rsvps["Robin Valfort@13|Robin Valfort"], "own check-in renamed")
+    assert(g.slots["Nadia@12"] == nil and g.slots["Nadia Brume@12"], "guildmate first-name record renamed, not deleted")
+    assert(g.slots["Nadia Brume@12"].author == "Nadia Brume")
     assert(g.slots["Alex@14"], "ambiguous first name (two members) is left alone")
     -- Another guild store of the same account is NOT touched (may belong to a different alt).
-    assert(w.ns.db.guilds["Autre Guilde|Alliance"].slots["William@15"]
-        and w.ns.db.guilds["Autre Guilde|Alliance"].slots["William Grimwell@15"] == nil,
+    assert(w.ns.db.guilds["Autre Guilde|Alliance"].slots["Robin@15"]
+        and w.ns.db.guilds["Autre Guilde|Alliance"].slots["Robin Valfort@15"] == nil,
         "other guild stores on the account must not be renamed by ResolveMe")
 
     -- Live edits are now accepted by the peer (sender == author), without any resync.
@@ -2093,15 +2097,15 @@ RunTest("18. Full name from roster (first-name UnitName, migration, ghost purge,
     local sent = #Bus.allSentPackets
     local s = w.ns:AddMySlot(now + 10800, now + 14400, { roles = 1, cats = 2 })
     Bus:FlushAll()
-    assert(s and s.author == "William Grimwell", "new slots carry the full name")
+    assert(s and s.author == "Robin Valfort", "new slots carry the full name")
     assert(h.ns:Slots()[s.id], "guildmate receives a live slot without /reload")
-    assert(h.ns:Events()["William Grimwell@13"], "guildmate got the renamed event through the login sync")
-    local rv = h.ns:SetMyRSVP("William Grimwell@13", "maybe", 2)
+    assert(h.ns:Events()["Robin Valfort@13"], "guildmate got the renamed event through the login sync")
+    local rv = h.ns:SetMyRSVP("Robin Valfort@13", "maybe", 2)
     Bus:FlushAll()
     assert(rv and w.ns:RSVPs()[rv.id] and w.ns:RSVPs()[rv.id].status == "maybe", "live check-in accepted")
     -- My own GUILD echo is recognized again (no self-processing).
     for i = sent + 1, #Bus.allSentPackets do
-        assert(Bus.allSentPackets[i].msg:find("~William~", 1, true) == nil, "nothing sent under the first name")
+        assert(Bus.allSentPackets[i].msg:find("~Robin~", 1, true) == nil, "nothing sent under the first name")
     end
 end)
 
@@ -2110,17 +2114,17 @@ end)
 ---------------------------------------------------------------------------
 RunTest("19. Name resolution edge cases (homonym GUID, no sync while unresolved, lock)", function()
     Bus:Reset()
-    local w = CreateClient({ name = "William Grimwell" })
-    local h = CreateClient({ name = "Hotoria Portsall" })
+    local w = CreateClient({ name = "Robin Valfort" })
+    local h = CreateClient({ name = "Nadia Brume" })
     for _, c in ipairs({ w, h }) do c:FireEvent("GUILD_ROSTER_UPDATE") end
     Bus:FlushAll()
 
     -- Fresh session where only a same-level, same-class homonym is listed (different GUID).
     local ns = w.ns
-    ns.meResolved, ns.me, ns.rosterSelf, ns.lastNormalize = nil, "William", nil, nil
-    Bus.guildMembers = { "William Autre", "Hotoria Portsall" }
+    ns.meResolved, ns.me, ns.rosterSelf, ns.lastNormalize = nil, "Robin", nil, nil
+    Bus.guildMembers = { "Robin Autre", "Nadia Brume" }
     w:FireEvent("GUILD_ROSTER_UPDATE")
-    assert(ns.rosterSelf == nil and ns.me == "William" and not ns.meResolved,
+    assert(ns.rosterSelf == nil and ns.me == "Robin" and not ns.meResolved,
         "a homonym with another GUID is never taken for me")
 
     local sent = #Bus.allSentPackets
@@ -2128,24 +2132,24 @@ RunTest("19. Name resolution edge cases (homonym GUID, no sync while unresolved,
     Bus:Advance(1)
     Bus:FlushAll(4)
     for i = sent + 1, #Bus.allSentPackets do
-        assert(Bus.allSentPackets[i].from ~= "William Grimwell", "no sync traffic while my full name is unknown")
+        assert(Bus.allSentPackets[i].from ~= "Robin Valfort", "no sync traffic while my full name is unknown")
     end
 
     -- Roster now lists me: resolution happens, the pending hello goes out, and the name is locked.
-    Bus.guildMembers = { "William Grimwell", "William Autre", "Hotoria Portsall" }
+    Bus.guildMembers = { "Robin Valfort", "Robin Autre", "Nadia Brume" }
     w:FireEvent("GUILD_ROSTER_UPDATE")
-    assert(ns.me == "William Grimwell" and ns.meResolved, "resolved once the roster lists me")
+    assert(ns.me == "Robin Valfort" and ns.meResolved, "resolved once the roster lists me")
     Bus:Advance(6)
     Bus:FlushAll()
     local hello = false
     for i = sent + 1, #Bus.allSentPackets do
         local p = Bus.allSentPackets[i]
-        if p.from == "William Grimwell" and p.channel == "GUILD" and p.msg:sub(1, 2) == "2E" then hello = true end
+        if p.from == "Robin Valfort" and p.channel == "GUILD" and p.msg:sub(1, 2) == "2E" then hello = true end
     end
     assert(hello, "the delayed hello is sent after resolution")
-    ns.rosterSelf = "William Autre"
+    ns.rosterSelf = "Robin Autre"
     ns:ResolveMe()
-    assert(ns.me == "William Grimwell", "the resolved name is locked for the session")
+    assert(ns.me == "Robin Valfort", "the resolved name is locked for the session")
 end)
 
 RunTest("20. Language override (/sw lang en | fr | auto, saved across sessions)", function()
@@ -2602,10 +2606,13 @@ RunTest("24. v0.7 Sync (2D digest blind-spot fix, combat SYNC_WINDOW, priority q
     Bus:FlushAll()
     assert(b.ns:Slots()[sLive.id] ~= nil, "live slot delivered")
 
-    -- d. PLAYER_GUILD_UPDATE clears cached roster immediately
+    -- d. PLAYER_GUILD_UPDATE clears the cached roster immediately when the guild changed
     assert(a.ns:IsGuildMember("Bruno Brume"), "Bruno in roster before guild change")
+    local homeGuild = a.guild
+    a.guild = "Autre Guilde"
     a:FireEvent("PLAYER_GUILD_UPDATE", "player")
-    assert(not a.ns:IsGuildMember("Bruno Brume"), "roster wiped immediately on PLAYER_GUILD_UPDATE")
+    assert(not a.ns:IsGuildMember("Bruno Brume"), "roster wiped immediately on a guild change")
+    a.guild = homeGuild
     a:FireEvent("GUILD_ROSTER_UPDATE")
 
     -- e. Permanent SendAddonMessage error drops immediately without 5 retries
@@ -2830,6 +2837,627 @@ RunTest("26. v0.7 Review fixes (relay-only author cap, transient send errors, /g
 
     -- g. Distinct short tags for Deadmines vs Dire Maul on narrow cards.
     assert(ns.Instances:GetShortName("dm") ~= ns.Instances:GetShortName("dml"), "DM and Dire Maul short tags differ")
+end)
+
+---------------------------------------------------------------------------
+-- TEST 27-30: v0.7.2 bug fixes
+---------------------------------------------------------------------------
+-- Frames sent since packet index `since` whose 2-character tag is in `tags`.
+local function CountFrames(since, tags)
+    local n = 0
+    for i = since + 1, #Bus.allSentPackets do
+        if tags[Bus.allSentPackets[i].msg:sub(1, 2)] then n = n + 1 end
+    end
+    return n
+end
+local RELAY_TAGS = { ["2l"] = true, ["2v"] = true, ["2c"] = true, ["2P"] = true }
+
+RunTest("27. v0.7.2 Announce with a note, role-aware dungeon invites, UBRS size", function()
+    Bus:Reset()
+    local a = CreateClient({ name = "Alice Aube", class = "MAGE", locale = "enUS" })
+    local ns = a.ns
+    local T, H, D = ns.ROLE_TANK, ns.ROLE_HEAL, ns.ROLE_DPS
+    local now = Bus.nowServer
+
+    -- Direct check-ins, one second apart in list order: { name, roles }
+    local rev = now
+    local function SignUp(ev, list)
+        for _, p in ipairs(list) do
+            local name = p[1]
+            if not ns.roster[name] then
+                Bus.guildMembers[#Bus.guildMembers + 1] = name
+                a:FireEvent("GUILD_ROSTER_UPDATE")
+            end
+            rev = rev + 1
+            local ok, why = ns:ApplyRSVP({
+                id = ev.id .. "|" .. name, eventId = ev.id, player = name, class = "MAGE", level = 60,
+                status = "yes", roles = p[2], rev = rev, deleted = false, updatedAt = rev,
+            }, name, false)
+            assert(ok, "check-in of " .. name .. " applied (got " .. tostring(why) .. ")")
+        end
+    end
+    local function Invited(ev)
+        wipeCompat(a.invitesSent)
+        ns.GroupInvite:InviteEventPresent(ev.id)
+        for _ = 1, 12 do Bus:Advance(0.5) end
+        local set = {}
+        for _, name in ipairs(a.invitesSent) do set[name] = true end
+        return set, #a.invitesSent
+    end
+    local function Dungeon(id) return ns:AddEvent({ instanceId = id, startTs = now + 7200, endTs = now + 14400 }) end
+
+    a:FireEvent("GUILD_ROSTER_UPDATE")
+
+    -- a. The note is part of the /g line without any raw pipe (the harness rejects it like the client).
+    local noted = ns:AddEvent({ instanceId = "hyjal", startTs = now + 7200, endTs = now + 14400, note = "Bring flasks" })
+    assert(ns.AnnounceEventInGuild(noted.id), "event with a note is announced")
+    assert(a.chatSent[#a.chatSent].msg:find("Bring flasks", 1, true), "note kept in the announcement")
+
+    -- b. More sign-ups than seats: the only tank and healer come first, whatever their name.
+    local ev = Dungeon("bmh")
+    ns:SetMyRSVP(ev.id, "yes", D)
+    SignUp(ev, { { "Bea", D }, { "Cid", D }, { "Dan", D }, { "Eli", D }, { "Tom", T }, { "Zoe", H } })
+    local set, n = Invited(ev)
+    assert(n == 4 and set.Tom and set.Zoe, "tank and healer invited")
+    assert(set.Bea and set.Cid, "remaining DPS seats go to the first sign-ups")
+
+    -- c. A flexible player leaves the seat to the only specialist.
+    local flex = Dungeon("bmh")
+    ns:SetMyRSVP(flex.id, "yes", D)
+    SignUp(flex, { { "Bea", D }, { "Cid", D }, { "Dan", D }, { "Flo", T + H }, { "Tom", T } })
+    set, n = Invited(flex)
+    assert(n == 4 and set.Flo and set.Tom, "flex tank/healer heals so the pure tank fits")
+
+    -- d. My own role counts: when I tank, no other tank takes the place of a healer or a DPS.
+    local mine = Dungeon("bmh")
+    ns:SetMyRSVP(mine.id, "yes", T)
+    SignUp(mine, { { "Tim", T }, { "Tom", T }, { "Bea", D }, { "Cid", D }, { "Dan", D }, { "Zoe", H } })
+    set, n = Invited(mine)
+    assert(n == 4 and set.Zoe and set.Bea and set.Cid and set.Dan, "healer and 3 DPS join the tank organizer")
+
+    -- e. No complete composition: the party is still filled, first sign-ups first.
+    local dps = Dungeon("bmh")
+    ns:SetMyRSVP(dps.id, "yes", D)
+    SignUp(dps, { { "Zed", D }, { "Bea", D }, { "Cid", D }, { "Dan", D }, { "Abe", D } })
+    set, n = Invited(dps)
+    assert(n == 4 and set.Zed and set.Bea and set.Cid and set.Dan and not set.Abe, "open seats filled in sign-up order")
+
+    -- A flexible player already seated is not moved around to let a later sign-up jump the queue.
+    local queue = Dungeon("bmh")
+    ns:SetMyRSVP(queue.id, "yes", T + D)
+    SignUp(queue, { { "Bea", D }, { "Cid", D }, { "Dan", D }, { "Zoe", H }, { "Tom", T } })
+    set, n = Invited(queue)
+    assert(n == 4 and set.Bea and set.Cid and set.Dan and set.Zoe and not set.Tom, "third DPS keeps the seat, I tank")
+
+    -- f. Upper Blackrock Spire takes 10 players: no 5-player cap, the group becomes a raid.
+    assert(ns.Instances:Get("ubrs").size == 10 and ns.Instances:Get("lbrs").size == 5, "UBRS is a 10-player instance")
+    local ubrs = Dungeon("ubrs")
+    SignUp(ubrs, { { "Bea", D }, { "Cid", D }, { "Dan", D }, { "Eli", D }, { "Tom", T }, { "Zoe", H } })
+    assert(ns.GroupInvite:InviteEventPresent(ubrs.id) == 6, "all 6 sign-ups invited")
+    assert(ns.GroupInvite.needRaid, "UBRS group converts to a raid")
+    ns.GroupInvite:Stop()
+end)
+
+RunTest("28. v0.7.2 Roster lifecycle (just logged in, loading screens, guild change)", function()
+    Bus:Reset()
+    local a = CreateClient({ name = "Alice Aube", class = "MAGE" })
+    local b = CreateClient({ name = "Bruno Brume", class = "DRUID" })
+    for _, cl in ipairs({ a, b }) do cl:FireEvent("GUILD_ROSTER_UPDATE") end
+    Bus:FlushAll()
+    Bus:Advance(60)
+    local now = Bus.nowServer
+
+    -- a. Bruno's cached roster still lists Alice as offline when she logs back in and says hello.
+    a.online = false
+    local missed = b.ns:AddMySlot(now + 3600, now + 7200, { roles = 2, cats = 2 })
+    Bus:FlushAll()
+    Bus.guildOnline["Alice Aube"] = false
+    b:FireEvent("GUILD_ROSTER_UPDATE")
+    a.online = true
+    Bus:Advance(40)
+    a.ns.Comm:Hello(true)
+    Bus:FlushAll()
+    assert(a.ns:Slots()[missed.id], "a peer heard on the addon channel gets its sync reply")
+    assert(b.ns:IsPlayerOnline("Alice Aube") == true, "a received message proves the sender is online")
+    b:FireEvent("GUILD_ROSTER_UPDATE")
+    assert(b.ns:IsPlayerOnline("Alice Aube") == false, "the next roster update stays authoritative")
+    Bus.guildOnline["Alice Aube"] = nil
+    b:FireEvent("GUILD_ROSTER_UPDATE")
+
+    -- b. PLAYER_GUILD_UPDATE without a guild change (loading screen) keeps the roster.
+    a:FireEvent("PLAYER_GUILD_UPDATE", "player")
+    assert(a.ns:IsGuildMember("Bruno Brume"), "roster kept when the guild did not change")
+
+    -- Same when the realm or the guild name is briefly unavailable: roster and queue survive.
+    a.inCombat = true
+    a.ns:AddMySlot(now + 25200, now + 28800, { roles = 4, cats = 2, customText = "still my guild" })
+    local queued = a.ns.Comm:QueueSize()
+    assert(queued > 0, "a frame is waiting")
+    local realmFn, infoFn = a.env.GetNormalizedRealmName, a.env.GetGuildInfo
+    a.env.GetNormalizedRealmName = function() return nil end
+    a:FireEvent("PLAYER_GUILD_UPDATE", "player")
+    a.env.GetNormalizedRealmName = realmFn
+    a.env.GetGuildInfo = function() return nil end
+    a:FireEvent("GUILD_ROSTER_UPDATE")
+    a:FireEvent("PLAYER_GUILD_UPDATE", "player")
+    a.env.GetGuildInfo = infoFn
+    a:FireEvent("PLAYER_GUILD_UPDATE", "player")
+    assert(a.ns:IsGuildMember("Bruno Brume"), "roster kept while guild info is loading")
+    assert(a.ns.Comm:QueueSize() >= queued, "queue kept while guild info is loading")
+    a.inCombat = false
+    Bus:FlushAll()
+
+    -- Guild change announced by the roster event first: old frames are dropped all the same.
+    a.inCombat = true
+    a.ns:AddMySlot(now + 32400, now + 36000, { roles = 4, cats = 2, customText = "roster event first" })
+    local home = a.guild
+    a.guild = "Troisieme Guilde"
+    a:FireEvent("GUILD_ROSTER_UPDATE")
+    a:FireEvent("PLAYER_GUILD_UPDATE", "player")
+    a.inCombat = false
+    local first = #Bus.allSentPackets
+    Bus:FlushAll()
+    for i = first + 1, #Bus.allSentPackets do
+        assert(not Bus.allSentPackets[i].msg:find("roster event first", 1, true), "old frames sent after a roster-first guild change")
+    end
+    a.guild = home
+    a:FireEvent("GUILD_ROSTER_UPDATE")
+
+    -- c. Guild change: roster wiped, then requested again once the client's 10 s throttle is over.
+    local requests, answered, last = 0, 0, Bus.nowMono - 1
+    a.env.C_GuildInfo.GuildRoster = function()
+        requests = requests + 1
+        if Bus.nowMono - last < 10 then return end -- ignored by the client
+        last = Bus.nowMono
+        answered = answered + 1
+        a:FireEvent("GUILD_ROSTER_UPDATE")
+    end
+    a.inCombat = true -- keeps the next broadcast in the queue
+    a.ns:AddMySlot(now + 10800, now + 14400, { roles = 4, cats = 2, customText = "old guild only" })
+    a.guild = "Autre Guilde"
+    a:FireEvent("PLAYER_GUILD_UPDATE", "player")
+    assert(requests == 1 and answered == 0, "first request falls inside the throttle")
+    assert(not a.ns:IsGuildMember("Bruno Brume"), "roster wiped when the guild changed")
+    for _ = 1, 13 do Bus:Advance(1) end
+    assert(answered == 1 and a.ns:IsGuildMember("Bruno Brume"), "roster requested again after the throttle")
+
+    -- d. Frames queued for the previous guild never reach the new one.
+    local mark = #Bus.allSentPackets
+    a.inCombat = false
+    Bus:FlushAll()
+    for i = mark + 1, #Bus.allSentPackets do
+        assert(not Bus.allSentPackets[i].msg:find("old guild only", 1, true), "old guild data sent to the new guild")
+    end
+    assert(a.ns.Comm:QueueSize() == 0, "stale frames dropped, queue drained")
+
+    -- e. Same after leaving without joining another guild.
+    a.inCombat = true
+    a.ns:AddMySlot(now + 18000, now + 21600, { roles = 4, cats = 2, customText = "left the guild" })
+    a.guild = nil
+    a:FireEvent("PLAYER_GUILD_UPDATE", "player")
+    assert(next(a.ns.roster) == nil, "roster wiped when leaving the guild")
+    a.inCombat = false
+    mark = #Bus.allSentPackets
+    Bus:FlushAll()
+    assert(#Bus.allSentPackets == mark and a.ns.Comm:QueueSize() == 0, "nothing sent once out of the guild")
+end)
+
+RunTest("29. v0.7.2 No redundant sync traffic (expired records, own relayed records)", function()
+    Bus:Reset()
+    local peers = {}
+    for i = 1, 4 do
+        peers[i] = CreateClient({ name = "Peer " .. string.char(64 + i), class = "MAGE" })
+    end
+    for _, cl in ipairs(peers) do cl:FireEvent("GUILD_ROSTER_UPDATE") end
+    Bus:FlushAll()
+    local a, b = peers[1], peers[2]
+    local now = Bus.nowServer
+    for h = 1, 10 do
+        b.ns:AddMySlot(now + h * 7200, now + h * 7200 + 3600, { roles = 4, cats = 2, customText = "slot " .. h })
+    end
+    Bus:FlushAll(2000)
+    Bus:Advance(60)
+    Bus:FlushAll(2000)
+
+    -- a. One slot expired: a peer that pruned it and peers that did not yet still agree.
+    Bus.nowServer = now + 2 * 7200 + 60
+    a.ns:Prune()
+    assert(CountTable(a.ns:Slots()) == 9 and CountTable(b.ns:Slots()) == 10, "only Peer A pruned the expired slot")
+    local mark = #Bus.allSentPackets
+    a.ns.Comm:Hello(true)
+    Bus:FlushAll(2000)
+    assert(CountFrames(mark, RELAY_TAGS) == 0, "an expired slot must not trigger a re-dump of its author")
+
+    -- b. My own records restored through a relay are declared, so peers stop re-sending them.
+    b.env.ScheduleWoWDB.guilds[b.ns:GuildKey()] = nil -- reinstall
+    Bus:Advance(60)
+    b.ns.Comm:Hello(true)
+    Bus:FlushAll(2000)
+    local viaRelay = 0
+    for _, r in pairs(b.ns:Slots()) do if r.viaRelay then viaRelay = viaRelay + 1 end end
+    assert(viaRelay == 9, "own slots restored from guildmates (got " .. viaRelay .. ")")
+    Bus:Advance(60)
+    mark = #Bus.allSentPackets
+    b.ns.Comm:Hello(true)
+    Bus:FlushAll(2000)
+    assert(CountFrames(mark, RELAY_TAGS) == 0, "restored records must not be re-sent at every hello")
+
+    -- c. They still reach a newcomer through the other guildmates.
+    local new = CreateClient({ name = "Peer Z", class = "ROGUE" })
+    for _, cl in ipairs(Bus.clients) do cl:FireEvent("GUILD_ROSTER_UPDATE") end
+    Bus:Advance(60)
+    new.ns.Comm:Hello(true)
+    Bus:FlushAll(2000)
+    assert(CountTable(new.ns:Slots()) == 9, "newcomer receives every live slot (got " .. CountTable(new.ns:Slots()) .. ")")
+end)
+
+RunTest("30. v0.7.2 Roles ticked before signing up survive a refresh", function()
+    Bus:Reset()
+    local a = CreateClient({ name = "Alice Aube", class = "PALADIN" })
+    local b = CreateClient({ name = "Bruno Brume", class = "DRUID" })
+    for _, cl in ipairs({ a, b }) do cl:FireEvent("GUILD_ROSTER_UPDATE") end
+    Bus:FlushAll()
+    local ns, now = a.ns, Bus.nowServer
+    local T, H, D = ns.ROLE_TANK, ns.ROLE_HEAL, ns.ROLE_DPS
+    local ev1 = b.ns:AddEvent({ instanceId = "hyjal", startTs = now + 7200, endTs = now + 14400 })
+    local ev2 = b.ns:AddEvent({ instanceId = "bd", startTs = now + 7200, endTs = now + 14400 })
+    Bus:FlushAll()
+    ns.db.lastRoles = D
+    InstallUIMock(a)
+    ns.UI:Toggle()
+    ns.UI:SelectTab(2)
+    local E = ns.EventsUI
+    local function Tick(mask)
+        for _, cb in ipairs(E.rsvpRoleChecks) do
+            cb:SetChecked(ns.HasBit(mask, cb.bit))
+            E:OnCheckinRoleToggled(cb)
+        end
+    end
+
+    E:SelectEvent(ev1.id)
+    assert(E:GetCheckedRoles() == D, "last used role proposed first")
+    Tick(T + H)
+    ns.UI:Refresh()
+    assert(E:GetCheckedRoles() == T + H, "ticked roles kept after a refresh")
+
+    E:SelectEvent(ev2.id)
+    assert(E:GetCheckedRoles() == D, "another event does not inherit the ticked roles")
+    E:SelectEvent(ev1.id)
+    Tick(T)
+    ns.UI:Refresh()
+    E:CommitCheckin("yes")
+    assert(ns:GetEventRoster(ev1.id).myRsvp.roles == T, "sign-up uses the ticked role")
+    ns.UI:Refresh()
+    assert(E:GetCheckedRoles() == T, "signed-up role shown")
+
+    -- Changing my mind after a "no": the new ticks are kept too.
+    E:CommitCheckin("no")
+    Tick(D)
+    ns.UI:Refresh()
+    assert(E:GetCheckedRoles() == D, "ticked roles kept after answering no")
+
+    -- Once signed up, the stored check-in is the reference again (e.g. changed on another PC).
+    ns:SetMyRSVP(ev1.id, "yes", H)
+    ns.UI:Refresh()
+    assert(E:GetCheckedRoles() == H, "stored check-in wins over an old draft")
+end)
+
+---------------------------------------------------------------------------
+-- TEST 31-33: v1.0 event alerts, copy to next week, /sw relay none traffic
+---------------------------------------------------------------------------
+local function CountLogs(c, needle)
+    local n = 0
+    for _, line in ipairs(c.logs) do
+        if line:find(needle, 1, true) then n = n + 1 end
+    end
+    return n
+end
+
+RunTest("31. v1.0 Event reminder, moved / cancelled alerts, login line", function()
+    Bus:Reset()
+    local a = CreateClient({ name = "Alice Aube", class = "PALADIN" }) -- organizer
+    local b = CreateClient({ name = "Bruno Brume", class = "DRUID" })  -- signed up
+    local c = CreateClient({ name = "Chloe Cendre", class = "PRIEST" }) -- absent
+    local d = CreateClient({ name = "Denis Dune", class = "MAGE" })    -- no answer
+    local all = { a, b, c, d }
+    for _, cl in ipairs(all) do cl:FireEvent("GUILD_ROSTER_UPDATE") end
+    Bus:FlushAll()
+    local now = Bus.nowServer
+    local D = a.ns.ROLE_DPS
+    local ev = a.ns:AddEvent({ title = "Sortie Alpha", startTs = now + 7200, endTs = now + 10800 })
+    Bus:FlushAll()
+    a.ns:SetMyRSVP(ev.id, "yes", D)
+    b.ns:SetMyRSVP(ev.id, "yes", D)
+    c.ns:SetMyRSVP(ev.id, "no", 0)
+    Bus:FlushAll()
+    for _, cl in ipairs(all) do cl.logs = {} end
+
+    -- a. Moved: told once to the signed-up players, never to the organizer or the others.
+    a.ns:UpdateEvent(ev.id, { note = "Potions" })
+    Bus:FlushAll()
+    assert(CountLogs(b, "Sortie Alpha") == 0, "a new note alone is not an alert")
+    a.ns:UpdateEvent(ev.id, { startTs = now + 9000, endTs = now + 12600 })
+    Bus:FlushAll()
+    assert(CountLogs(b, "Sortie Alpha") == 1, "signed-up player told about the new time, got " .. CountLogs(b, "Sortie Alpha"))
+    assert(CountLogs(b, b.ns.Theme.HM(now + 9000)) == 1 and CountLogs(b, b.ns.Theme.HM(now + 7200)) == 1, "new and old times shown")
+    for _, cl in ipairs({ a, c, d }) do
+        assert(CountLogs(cl, "Sortie Alpha") == 0, cl.name .. " must not be alerted")
+    end
+
+    -- Many changes in a row (indecisive or malicious organizer): one line with the final time.
+    b.logs = {}
+    for i = 1, 8 do a.ns:UpdateEvent(ev.id, { startTs = now + 9000 + i * 900, endTs = now + 12600 + i * 900 }) end
+    a.ns:UpdateEvent(ev.id, { startTs = now + 9900, endTs = now + 13500 })
+    Bus:FlushAll()
+    assert(CountLogs(b, "Sortie Alpha") == 1 and CountLogs(b, b.ns.Theme.HM(now + 9900)) == 1, "one line, final time, got " .. CountLogs(b, "Sortie Alpha"))
+    b.logs = {}
+    a.ns:UpdateEvent(ev.id, { startTs = now + 10800, endTs = now + 14400 })
+    a.ns:UpdateEvent(ev.id, { startTs = now + 9900, endTs = now + 13500 })
+    Bus:FlushAll()
+    assert(CountLogs(b, "Sortie Alpha") == 0, "moved and moved back: nothing to say")
+    a.ns:UpdateEvent(ev.id, { startTs = now + 9000, endTs = now + 12600 })
+    Bus:FlushAll()
+
+    -- My own event edited from another PC comes back through a guildmate: I already know.
+    local mine = {}
+    for k, v in pairs(a.ns:Events()[ev.id]) do mine[k] = v end
+    mine.rev, mine.startTs = mine.rev + 1, mine.startTs + 900
+    assert(a.ns:ApplyEvent(mine, "Bruno Brume", true), "own event restored through a relay")
+    assert(CountLogs(a, "Sortie Alpha") == 0, "never alerted about my own event")
+
+    -- b. Moved while I was offline: told once, although every guildmate relays the change.
+    b.online = false
+    a.ns:UpdateEvent(ev.id, { startTs = now + 9900, endTs = now + 13500 })
+    Bus:FlushAll()
+    b.online = true
+    b.logs = {}
+    Bus:Advance(60)
+    b.ns.Comm:Hello(true)
+    Bus:FlushAll(2000)
+    assert(b.ns:Events()[ev.id].startTs == now + 9900, "change received at the next sync")
+    assert(CountLogs(b, "Sortie Alpha") == 1, "told once, got " .. CountLogs(b, "Sortie Alpha"))
+
+    -- c. Reminder: once, 15 minutes before, signed-up players only.
+    for _, cl in ipairs(all) do cl.logs = {} cl.sounds = {} end
+    local start = now + 9900
+    local function At(ts)
+        Bus:Advance(ts - Bus.nowServer)
+        Bus:Advance(0)
+    end
+    At(start - 16 * 60)
+    assert(CountLogs(b, "Sortie Alpha") == 0, "too early for the reminder")
+    At(start - 14 * 60)
+    assert(CountLogs(b, "14 min") == 1 and #b.sounds == 1, "reminder with a sound and the real minutes left")
+    assert(CountLogs(a, "14 min") == 1, "a signed-up organizer is reminded too")
+    assert(#c.sounds + #d.sounds == 0, "absent or silent players are not reminded")
+    At(start - 12 * 60)
+    assert(CountLogs(b, "Sortie Alpha") == 1 and #b.sounds == 1, "reminded once")
+
+    -- d. A /reload does not remind again, a new start time does.
+    local r = CreateClient({ name = "Bruno Brume", class = "DRUID", initialDB = b.env.ScheduleWoWDB })
+    table.remove(Bus.clients, 2) -- the old session of Bruno
+    b = r
+    At(start - 11 * 60)
+    At(start - 10 * 60)
+    assert(#b.sounds == 0, "no second reminder after /reload")
+    a.ns:UpdateEvent(ev.id, { startTs = start + 1800, endTs = start + 5400 })
+    Bus:FlushAll()
+    At(start + 1800 - 10 * 60)
+    assert(#b.sounds == 1, "reminded again for the new time")
+    At(start + 1800 + 60)
+    assert(next(b.ns.db.reminded or {}) == nil, "old reminders are forgotten")
+
+    -- e. Cancelled: told once; not when it is already over.
+    now = Bus.nowServer
+    local ev2 = a.ns:AddEvent({ title = "Sortie Beta", startTs = now + 7200, endTs = now + 10800 })
+    local ev3 = a.ns:AddEvent({ title = "Sortie Gamma", startTs = now + 60, endTs = now + 120 })
+    Bus:FlushAll()
+    for _, cl in ipairs({ b, c }) do
+        cl.ns:SetMyRSVP(ev2.id, cl == b and "yes" or "maybe", D)
+        cl.ns:SetMyRSVP(ev3.id, "yes", D)
+    end
+    Bus:FlushAll()
+    Bus:Advance(300)
+    b.logs, c.logs = {}, {}
+    a.ns:DeleteEvent(ev2.id)
+    a.ns:DeleteEvent(ev3.id)
+    Bus:FlushAll()
+    assert(CountLogs(b, "Sortie Beta") == 1, "cancellation told to the signed-up player")
+    assert(CountLogs(c, "Sortie Beta") == 0, "a maybe is not a sign-up")
+    assert(CountLogs(b, "Sortie Gamma") == 0, "an event already over is not announced as cancelled")
+
+    -- Same for an old sign-up, which is pruned as soon as its event is cancelled (each sync prunes).
+    for _, offline in ipairs({ false, true }) do
+        now = Bus.nowServer
+        local old = a.ns:AddEvent({ title = "Sortie Theta", startTs = now + 4 * 3600, endTs = now + 5 * 3600 })
+        Bus:FlushAll()
+        b.ns:SetMyRSVP(old.id, "yes", D)
+        Bus:FlushAll()
+        Bus:Advance(2 * 3600)
+        Bus:FlushAll(2000)
+        b.logs = {}
+        b.online = not offline
+        a.ns:DeleteEvent(old.id)
+        if offline then
+            Bus:FlushAll(2000)
+            b.online = true
+            Bus:Advance(60)
+            b.ns.Comm:Hello(true)
+        end
+        for _ = 1, 60 do
+            if b.ns:Events()[old.id].deleted then break end
+            Bus:FlushAll(1)
+        end
+        assert(b.ns:Events()[old.id].deleted, "cancellation received")
+        assert(CountLogs(b, "Sortie Theta") == 0, "still within the delay")
+        b.ns:Prune()
+        Bus:FlushAll(2000)
+        assert(CountLogs(b, "Sortie Theta") == 1, "old sign-up told about the cancellation (offline: "
+            .. tostring(offline) .. "), got " .. CountLogs(b, "Sortie Theta"))
+    end
+
+    -- f. Signing up in the last minutes needs no reminder.
+    now = Bus.nowServer
+    local ev4 = a.ns:AddEvent({ title = "Sortie Delta", startTs = now + 600, endTs = now + 4200 })
+    Bus:FlushAll()
+    b.ns:SetMyRSVP(ev4.id, "yes", D)
+    b.sounds = {}
+    At(now + 120)
+    assert(#b.sounds == 0, "just signed up: no reminder")
+
+    -- g. Login line: real logins only, next 7 days, and how many still wait for my answer.
+    now = Bus.nowServer
+    a.ns:AddEvent({ title = "Sortie Epsilon", startTs = now + 86400, endTs = now + 90000 })
+    a.ns:AddEvent({ title = "Sortie Zeta", startTs = now + 8 * 86400, endTs = now + 8 * 86400 + 3600 })
+    Bus:FlushAll()
+    local L = b.ns.L
+    b.logs = {}
+    At(now + 60)
+    assert(CountLogs(b, L.ALERT_WEEK:match("^(.-)%%d")) == 0, "no login line after a /reload")
+    b:FireEvent("PLAYER_ENTERING_WORLD", true, false)
+    At(now + 120)
+    assert(CountLogs(b, string.format(L.ALERT_WEEK, 2)) == 1, "two events ahead: Delta and Epsilon, not Alpha (started) nor Zeta (in 8 days)")
+    assert(CountLogs(b, string.format(L.ALERT_WEEK_OPEN, 1)) == 1, "one of them without my answer")
+    At(now + 180)
+    b:FireEvent("PLAYER_ENTERING_WORLD", false, false) -- loading screen
+    At(now + 240)
+    assert(CountLogs(b, string.format(L.ALERT_WEEK, 2)) == 1, "shown once per login")
+
+    -- /sw recap removes that line only, and brings it back.
+    local function Login()
+        b.logs = {}
+        b:FireEvent("PLAYER_ENTERING_WORLD", true, false)
+        At(Bus.nowServer + 60)
+        return CountLogs(b, L.ALERT_WEEK:match("^(.-)%%d"))
+    end
+    b.env.SlashCmdList.SCHEDULEWOW("recap")
+    assert(CountLogs(b, L.RECAP_OFF) == 1, "/sw recap says it is off")
+    assert(Login() == 0, "no login line once turned off")
+    assert(not b.ns.db.alertsOff, "event alerts stay on")
+    b.env.SlashCmdList.SCHEDULEWOW("recap")
+    assert(CountLogs(b, L.RECAP_ON) == 1 and Login() == 1, "/sw recap again brings the line back")
+    b.ns.db.alertsOff = true
+    assert(Login() == 1, "the alerts checkbox does not hide the login line")
+    b.ns.db.alertsOff = nil
+
+    -- h. Switched off, or in demo mode: silence.
+    now = Bus.nowServer
+    local ev5 = a.ns:AddEvent({ title = "Sortie Eta", startTs = now + 3600, endTs = now + 7200 })
+    Bus:FlushAll()
+    for _, cl in ipairs({ b, c }) do cl.ns:SetMyRSVP(ev5.id, "yes", D) end
+    Bus:FlushAll()
+    b.logs, b.sounds, c.sounds = {}, {}, {}
+    b.ns.db.alertsOff = true
+    c.ns.Demo:Start()
+    local fake = c.ns:AddEvent({ title = "Sortie Demo", startTs = now + 3600, endTs = now + 7200 })
+    assert(c.ns:SetMyRSVP(fake.id, "yes", D), "signed up in demo mode")
+    At(now + 3600 - 600)
+    a.ns:DeleteEvent(ev5.id)
+    Bus:FlushAll()
+    assert(CountLogs(b, "Sortie Eta") == 0 and #b.sounds == 0, "nothing when alerts are off")
+    assert(#c.sounds == 0, "nothing in demo mode")
+end)
+
+RunTest("32. v1.0 Copy a slot to next week, alerts checkbox", function()
+    Bus:Reset()
+    local cl = CreateClient({ name = "Alice Aube", class = "PALADIN" })
+    cl:FireEvent("GUILD_ROSTER_UPDATE")
+    InstallUIMock(cl)
+    local ns, UI, Theme = cl.ns, cl.ns.UI, cl.ns.Theme
+    ns.db.helpSeen = true
+    UI:Toggle()
+    local d0 = Theme.AddDays(Theme.DayStart(Bus.nowServer), 2)
+    local rec = ns:AddMySlot(ns.WallClock(d0, 20 * 60), ns.WallClock(d0, 23 * 60), {
+        roles = ns.ROLE_TANK + ns.ROLE_HEAL, cats = ns.CAT_RAIDS, instances = { "bd" }, customText = "Vocal",
+    })
+    UI:DuplicateSlot(rec, 7)
+    local d7 = Theme.AddDays(d0, 7)
+    local copy
+    for _, r in pairs(ns:Slots()) do if r.id ~= rec.id then copy = r end end
+    assert(copy and copy.startTs == ns.WallClock(d7, 20 * 60) and copy.endTs == ns.WallClock(d7, 23 * 60), "same hours, 7 days later")
+    assert(copy.roles == rec.roles and copy.cats == rec.cats and copy.instances[1] == "bd" and copy.customText == "Vocal", "same content")
+    UI:DuplicateSlot(rec, 7)
+    assert(CountActive(ns:Slots()) == 2, "copying twice does not pile up slots")
+    local far = ns:AddMySlot(ns.WallClock(Theme.AddDays(d0, 24), 20 * 60), ns.WallClock(Theme.AddDays(d0, 24), 21 * 60), { roles = 1, cats = 2 })
+    UI:DuplicateSlot(far, 7)
+    assert(CountActive(ns:Slots()) == 3, "no copy beyond 30 days")
+
+    -- The menu offers it, and the settings can turn alerts off and on (with the sound as a preview).
+    local items
+    Theme.ContextMenu = function(_, list) items = list return true end
+    UI:OpenSlotMenu({ rec = rec })
+    local found
+    for _, it in ipairs(items) do if it.text == ns.L.DUPLICATE_NEXT_WEEK then found = it end end
+    assert(found, "right-click menu has the entry")
+    local box
+    for _, it in ipairs(UI:BuildSettingsItems()) do if it.text == ns.L.ALERTS then box = it end end
+    assert(box and box.checkbox and box.checked(), "alerts are on by default")
+    box.func()
+    assert(not box.checked() and ns.db.alertsOff and #cl.sounds == 0, "turned off, silently")
+    box.func()
+    assert(box.checked() and not ns.db.alertsOff and #cl.sounds == 1, "turned on again, with the sound")
+    local recap
+    for _, it in ipairs(UI:BuildSettingsItems()) do if it.text == ns.L.RECAP then recap = it end end
+    assert(recap and recap.checkbox and recap.checked(), "the login line has its own checkbox, on by default")
+    recap.func()
+    assert(not recap.checked() and ns.db.recapOff and box.checked(), "login line off, alerts untouched")
+    recap.func()
+    assert(recap.checked() and not ns.db.recapOff, "login line on again")
+end)
+
+RunTest("33. v1.0 /sw relay none: guildmates stop sending what would be refused", function()
+    Bus:Reset()
+    local peers = {}
+    for i = 1, 4 do peers[i] = CreateClient({ name = "Peer " .. string.char(64 + i), class = "MAGE" }) end
+    for _, cl in ipairs(peers) do cl:FireEvent("GUILD_ROSTER_UPDATE") end
+    Bus:FlushAll()
+    local a, b, n = peers[1], peers[2], peers[4]
+    n.online = false
+    local now = Bus.nowServer
+    for h = 1, 5 do
+        a.ns:AddMySlot(now + h * 7200, now + h * 7200 + 3600, { roles = 4, cats = 2, customText = "a" .. h })
+        b.ns:AddMySlot(now + h * 7200, now + h * 7200 + 3600, { roles = 4, cats = 2, customText = "b" .. h })
+    end
+    Bus:FlushAll(2000)
+    n.online = true
+    n.ns:SetRelayTrust("none")
+
+    -- a. Only the authors answer, each with its own records, even through the deferred reply.
+    Bus:Advance(60)
+    n.ns.Comm:Hello(true)
+    n.ns.Comm:Hello(true)
+    Bus:FlushAll(2000)
+    assert(CountActive(n.ns:Slots()) == 10, "authors still send their own slots, got " .. CountActive(n.ns:Slots()))
+    for _, p in ipairs(Bus.allSentPackets) do
+        if p.target == n.name and p.msg:find("^2l~") then
+            assert(p.msg:sub(4, 3 + #p.from) == p.from, "third-party relay sent to a client that refuses it: " .. p.msg)
+        end
+    end
+
+    -- b. The author is offline: nobody insists, and I do not ask at every hello of the others.
+    a.online = false
+    n.env.ScheduleWoWDB.guilds[n.ns:GuildKey()] = nil
+    Bus:Advance(60)
+    n.ns.Comm:Hello(true)
+    Bus:FlushAll(2000)
+    assert(CountActive(n.ns:Slots()) == 5, "only the online author's slots")
+    Bus:Advance(60)
+    local mark = #Bus.allSentPackets
+    peers[3].ns.Comm:Hello(true)
+    Bus:FlushAll(2000)
+    for i = mark + 1, #Bus.allSentPackets do
+        assert(Bus.allSentPackets[i].from ~= n.name, "must not ask Peer C for data it would refuse")
+    end
+
+    -- c. Relays accepted again: everything arrives, even when the switch happens while the
+    -- others hold my previous summary for later (cooldown).
+    n.ns.Comm:Hello(true)
+    Bus:FlushAll(2)
+    n.ns.Comm:Hello(true)
+    n.ns:SetRelayTrust("guild")
+    n.ns.Comm:Hello(true)
+    Bus:FlushAll(2000)
+    assert(CountActive(n.ns:Slots()) == 10, "relays work again")
 end)
 
 ---------------------------------------------------------------------------

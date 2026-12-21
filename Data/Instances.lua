@@ -38,7 +38,7 @@ local LIST = {
     { id = "st",    short = "ST",     type = "dungeon", minLevel = 45, maxLevel = 55, size = 5, forever = false, upcoming = false, fr = "Temple d'Atal'Hakkar",        en = "The Temple of Atal'Hakkar" },
     { id = "brd",   short = "BRD",    type = "dungeon", minLevel = 52, maxLevel = 60, size = 5, forever = false, upcoming = false, fr = "Profondeurs de Rochenoire",   en = "Blackrock Depths" },
     { id = "lbrs",  short = "LBRS",   type = "dungeon", minLevel = 55, maxLevel = 60, size = 5, forever = false, upcoming = false, fr = "Pic de Rochenoire Inférieur", en = "Lower Blackrock Spire" },
-    { id = "ubrs",  short = "UBRS",   type = "dungeon", minLevel = 55, maxLevel = 60, size = 5, forever = false, upcoming = false, fr = "Pic de Rochenoire Supérieur", en = "Upper Blackrock Spire" },
+    { id = "ubrs",  short = "UBRS",   type = "dungeon", minLevel = 55, maxLevel = 60, size = 10, forever = false, upcoming = false, fr = "Pic de Rochenoire Supérieur", en = "Upper Blackrock Spire" },
     { id = "strat", short = "Strat",  type = "dungeon", minLevel = 55, maxLevel = 60, size = 5, forever = false, upcoming = false, fr = "Stratholme",                  en = "Stratholme" },
     { id = "dml",   short = "DireM",  type = "dungeon", minLevel = 56, maxLevel = 60, size = 5, forever = false, upcoming = false, fr = "Hache-Tripes",                en = "Dire Maul" },
     { id = "scholo",short = "Scholo", type = "dungeon", minLevel = 58, maxLevel = 60, size = 5, forever = false, upcoming = false, fr = "Scholomance",                 en = "Scholomance" },

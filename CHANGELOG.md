@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.0.0
+
+- **Reminders and alerts for your events**, only visible to you:
+  - a message and a sound 15 minutes before an event you signed up for;
+  - a message when the organizer moves or cancels an event you signed up for, even if it happened while you were offline;
+  - one line at login: how many events are planned in the next 7 days, and how many still wait for your answer (`/sw recap` hides it).
+  - Two checkboxes in Settings: one for the reminders and alerts, one for the login line.
+- **Duplicate to next week:** new entry in the right-click menu of your availability slots.
+- **Smarter dungeon invites:** when more players signed up than a 5-player dungeon can take, "Invite all signed up" now builds a tank + healer + 3 DPS group, taking the first sign-ups for each role and counting the players already in your group. It used to take the first names in alphabetical order.
+- **Upper Blackrock Spire now counts as a 10-player instance:** invites no longer stop at 5 and the group is converted to a raid.
+- **Fixed Announce /g** for events with a note: the message contained a character that the chat refuses.
+- **Fixed role checkboxes** going back to your last used role before you had time to sign up.
+- **Fixed missing data right after login:** guildmates whose roster still listed you as offline did not answer your sync request. The guild roster is also no longer cleared on loading screens, only when you change guild.
+- **Less sync traffic:** an expired entry no longer makes guildmates re-send everything its author shared, and entries restored after a reinstall are no longer sent back to you at every sync. Works best once the whole guild has updated.
+- **`/sw relay none`:** guildmates on 1.0.0 or later no longer send you the relayed data you refuse.
+- Messages still waiting to be sent when you change guild are now dropped.
+
 ## 0.7.1
 
 - **Fixed chat spam:** the "X entries in your name were received via ..." message no longer shows up in chat after every sync (another PC, reinstall, guildmates resending your own entries). It now only appears with `/sw debug` on. Your entries are still restored from guildmates as before.

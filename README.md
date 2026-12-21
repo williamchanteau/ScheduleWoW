@@ -5,7 +5,7 @@
 <p align="center">
   <b>Guild availability planner and event sign-ups for World of Warcraft: Forever.</b><br>
   <a href="https://www.curseforge.com/wow/addons/schedulewow"><img src="https://img.shields.io/badge/CurseForge-ScheduleWoW-F16436?logo=curseforge&logoColor=white" alt="CurseForge"></a>
-  <a href="../../releases/latest"><img src="https://img.shields.io/badge/version-0.7.1-2f6fb5" alt="Version 0.7.1"></a>
+  <a href="../../releases/latest"><img src="https://img.shields.io/badge/version-1.0.0-2f6fb5" alt="Version 1.0.0"></a>
 </p>
 
 Stop asking "who's on tonight?" in guild chat. Everyone paints the hours they can play on a shared week grid, so you see at a glance when a full group is around. Organizers post a dungeon, a raid or any custom event, guildmates sign up with their role, and the organizer invites everyone in one click.
@@ -24,13 +24,14 @@ Everything syncs between guildmates through the addon channel: **no website, no 
 - Each slot says **who you can play** (Tank / Heal / DPS), **what you want to do** (leveling, dungeons, raids, specific instances) and a short note.
 - **Guild heatmap**: shaded columns show when guildmates are available. A teal outline appears when a **full group** can be formed (5, 10 or 20 players). Filter by role, activity and level.
 - Click a shaded area to list those players, see who is **online** or **already in your group**, and invite or whisper them straight away.
-- Right-click your slots to edit, **duplicate to tomorrow** or delete (with Undo).
+- Right-click your slots to edit, **duplicate to tomorrow or to next week**, or delete (with Undo).
 
 ### ⚔️ Events
 - Create an event for **one or several dungeons or raids** (up to 4, decided on the spot), **any raid / any dungeon** (decide later), or a custom title. Several events can run at the same time.
 - Guildmates sign up as **Signed up / Maybe / Absent** with their role(s). Live role counts, a fill bar, and online / in-group badges on the roster.
 - **Invite all signed up** in one click: offline players are skipped, a 5-player dungeon is never turned into a raid, raids are converted automatically when needed.
 - **Announce in /g** in one click, or **copy for Discord** with timestamps that show in each reader's own timezone.
+- **Reminders and alerts**, only visible to you: a message and a sound 15 minutes before an event you signed up for, a message when the organizer moves or cancels it, and one line at login with the events ahead and those waiting for your answer (`/sw recap` hides that line). Each has its checkbox in Settings.
 - The event detail shows the instance's artwork (Forever loading screens, classic Encounter Journal paintings).
 
 ### ✨ Comfort
@@ -66,12 +67,13 @@ Your guildmates need the addon too: data is shared only between players who have
 | `/sw demo` | Demo mode with a sample guild (nothing saved or sent) |
 | `/sw sync` | Sync with the guild now |
 | `/sw minimap` | Show / hide the minimap button |
+| `/sw recap` | Show / hide the events line at login |
 | `/sw lang en` \| `fr` \| `auto` | Addon language (`auto` follows your game) |
 | `/sw relay` | Relay trust settings (see below) |
 | `/sw status` | What the sync relies on (name, guild, roster, records) |
 | `/sw debug` | Sync diagnostics in chat |
 
-The ⚙ gear button (bottom-right) gathers the same settings: relay trust, animations, minimap button, window scale, language, Sync now and demo mode.
+The ⚙ gear button (bottom-right) gathers the same settings: relay trust, animations, event alerts, minimap button, window scale, language, Sync now and demo mode.
 
 ## How sync works (and why it is safe)
 
@@ -111,9 +113,10 @@ Bug reports and ideas are welcome in [Issues](../../issues). For a Lua error, ru
 
 - **Dispos** : chacun peint ses créneaux sur une grille de la semaine (glisser pour créer, déplacer, redimensionner) avec ses rôles, ce qu'il veut faire (XP, donjons, raids) et une note. La heatmap montre quand la guilde est là, et un contour cyan signale qu'un groupe complet (5, 10 ou 20 joueurs) est possible.
 - **Événements** : un ou plusieurs donjons ou raids, « n'importe quel raid / donjon » (à définir), ou un titre libre. Inscription Inscrit / Peut-être / Absent avec son rôle, et invitation de tous les inscrits en ligne en un clic (un donjon à 5 n'est jamais passé en raid).
+- **Rappels et alertes**, visibles par toi seul : un message et un son 15 minutes avant un événement où tu es inscrit, un message s'il est déplacé ou annulé, et une ligne à la connexion avec les événements à venir (`/sw recap` la masque). Chacun a sa case dans les réglages.
 - **Partage** : annonce en `/g` en un clic, ou copie pour Discord avec des heures adaptées au fuseau de chacun.
 - **Synchro** entre membres de la guilde via le canal d'addon : pas de site, pas de bot, pas de compte.
 
 **Installation :** via [CurseForge](https://www.curseforge.com/wow/addons/schedulewow) (recommandé), ou télécharge le zip dans [Releases](../../releases/latest) et extrais-le dans `World of Warcraft\_forever_\Interface\AddOns\`. Tes coéquipiers doivent aussi avoir l'addon.
 
-**Commandes :** `/sw` ouvre le planning, `/sw help` affiche le guide rapide, `/sw demo` montre une guilde fictive (rien n'est sauvegardé ni envoyé), `/sw sync` force la synchro, `/sw minimap` affiche/masque le bouton minimap, `/sw relay` règle la confiance accordée aux relais, `/sw lang fr` | `en` | `auto` choisit la langue.
+**Commandes :** `/sw` ouvre le planning, `/sw help` affiche le guide rapide, `/sw demo` montre une guilde fictive (rien n'est sauvegardé ni envoyé), `/sw sync` force la synchro, `/sw minimap` affiche/masque le bouton minimap, `/sw recap` affiche/masque la ligne de connexion, `/sw relay` règle la confiance accordée aux relais, `/sw lang fr` | `en` | `auto` choisit la langue.

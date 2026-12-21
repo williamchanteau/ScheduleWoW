@@ -217,6 +217,18 @@ function UI:BuildSettingsItems()
         checked = function() return not (ns.db and ns.db.reduceMotion) end,
         func = ToggleMotion,
     }
+    items[#items + 1] = {
+        text = L.ALERTS,
+        checkbox = true,
+        checked = function() return not (ns.db and ns.db.alertsOff) end,
+        func = function() ns.Alerts:SetOn(ns.db.alertsOff == true) end,
+    }
+    items[#items + 1] = {
+        text = L.RECAP,
+        checkbox = true,
+        checked = function() return not (ns.db and ns.db.recapOff) end,
+        func = function() ns.Alerts:ToggleRecap() end,
+    }
     if ns.Integration and ns.Integration.ToggleMinimap then
         items[#items + 1] = {
             text = L.SHOW_MINIMAP,
@@ -789,14 +801,13 @@ function UI:OpenQuickNewSlot()
     self:OpenEditor(nil, s, e)
 end
 
-function UI:DuplicateSlotNextDay(rec)
+function UI:DuplicateSlot(rec, days)
     if not rec or rec.deleted then return end
     local now = Theme.Now()
     local d0 = Theme.DayStart(rec.startTs)
-    local nextDay = Theme.AddDays(d0, 1)
     local startMin = ns.MinuteOfDay(rec.startTs, d0)
     local dur = rec.endTs - rec.startTs
-    local newStart = ns.WallClock(nextDay, startMin)
+    local newStart = ns.WallClock(Theme.AddDays(d0, days), startMin)
     local newEnd = newStart + dur
     if newStart > now + ns.MAX_AHEAD then
         self:Notify(L.TOO_FAR, "error")
@@ -806,7 +817,10 @@ function UI:DuplicateSlotNextDay(rec)
     local res = ns:AddMySlot(newStart, newEnd, {
         roles = roles, cats = rec.cats, instances = rec.instances, customText = rec.customText,
     })
-    if res then self:Notify(L.SLOT_SAVED, "success") end
+    if res then
+        -- The copy may be in a week that is not on screen: say where it went.
+        self:Notify(string.format(L.SLOT_COPIED, Theme.DayHeader(newStart) .. " " .. Theme.HM(newStart)), "success")
+    end
 end
 
 function UI:OpenSlotMenu(block)
@@ -815,7 +829,8 @@ function UI:OpenSlotMenu(block)
     local items = {
         { title = Theme.HM(rec.startTs) .. " - " .. Theme.HM(rec.endTs) },
         { text = L.EDIT, func = function() UI:OpenEditor(rec) end },
-        { text = L.DUPLICATE_TOMORROW, func = function() UI:DuplicateSlotNextDay(rec) end },
+        { text = L.DUPLICATE_TOMORROW, func = function() UI:DuplicateSlot(rec, 1) end },
+        { text = L.DUPLICATE_NEXT_WEEK, func = function() UI:DuplicateSlot(rec, 7) end },
         { divider = true },
         { text = L.DELETE, func = function() UI:DeleteSlotWithUndo(rec, block) end },
     }

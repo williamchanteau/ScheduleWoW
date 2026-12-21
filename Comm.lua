@@ -12,6 +12,7 @@
 --   Summary & reconciliation:
 --     2S~owner=sRev.sCnt:eRev.eCnt:rRev.rCnt~...
 --     2D~owner=sDig.eDig.rDig~...   (v0.7 optional per-owner digests; ignored by v0.4-v0.6)
+--     2N                   (v1.0, before 2E) I refuse relays: only send me your own records
 --     2E                   End of summary
 --   Multi-part chunking (automatically splits any logical frame > 250 bytes):
 --     2P~msgId~idx~total~slice
@@ -59,14 +60,15 @@ end
 local tokens = MAX_TOKENS
 local lastRefill = GetTime and GetTime() or 0
 local msgSeq = 0
-local partialSummary = {}   -- key -> { ts, firstTs, n, sum }
+local partialSummary = {}   -- key -> { ts, firstTs, n, sum, noRelay }
 local chunkBuffers = {}
 local lastReconcile = {}    -- sender -> GetTime() of the last reconciliation
-local pendingReconcile = {} -- sender -> { theirs, fromGuild } deferred to the end of the cooldown
+local pendingReconcile = {} -- sender -> { theirs, fromGuild, noRelay } deferred to the end of the cooldown
 local globalSyncUntil = -1
 local globalSyncCap = -1
 local peerSyncUntil = {}
 local peerSyncCap = {}
+local guildEpoch = 0        -- bumped on a guild change: delayed replies of the old guild are void
 
 local function Dbg(...) ns.Debug(...) end
 local seenSenders, seenSendersCount = {}, 0 -- raw sender names already reported by /sw debug
@@ -505,7 +507,8 @@ function Comm:BroadcastRSVPs(list)
     end
 end
 
--- My own records that reached me through a third party are never re-sent (see ApplySlot).
+-- My own records that reached me through a third party are never re-sent (see ApplySlot). They
+-- are still counted in my summary, or every peer would send them back to me at each hello.
 local function Sendable(rec, owner)
     return not (rec.viaRelay and owner == ns.me)
 end
@@ -522,33 +525,30 @@ local function EnsureSummaryEntry(sum, owner)
 end
 
 local function BuildSummary()
+    -- Peers prune at different times: a leftover expired record would change the digest of its
+    -- author and make everyone re-send all of that author's records.
+    ns:Prune()
     local sum = {}
     local store = ns:GuildStore()
     if not store then return sum end
 
     for _, r in pairs(store.slots) do
-        if Sendable(r, r.author) then
-            local e = EnsureSummaryEntry(sum, r.author)
-            e.sCnt = e.sCnt + 1
-            if r.rev > e.sRev then e.sRev = r.rev end
-            e.sDig = (e.sDig + HashRec(r.id, r.rev)) % DIGEST_MOD
-        end
+        local e = EnsureSummaryEntry(sum, r.author)
+        e.sCnt = e.sCnt + 1
+        if r.rev > e.sRev then e.sRev = r.rev end
+        e.sDig = (e.sDig + HashRec(r.id, r.rev)) % DIGEST_MOD
     end
     for _, ev in pairs(store.events) do
-        if Sendable(ev, ev.author) then
-            local e = EnsureSummaryEntry(sum, ev.author)
-            e.eCnt = e.eCnt + 1
-            if ev.rev > e.eRev then e.eRev = ev.rev end
-            e.eDig = (e.eDig + HashRec(ev.id, ev.rev)) % DIGEST_MOD
-        end
+        local e = EnsureSummaryEntry(sum, ev.author)
+        e.eCnt = e.eCnt + 1
+        if ev.rev > e.eRev then e.eRev = ev.rev end
+        e.eDig = (e.eDig + HashRec(ev.id, ev.rev)) % DIGEST_MOD
     end
     for _, rv in pairs(store.rsvps) do
-        if Sendable(rv, rv.player) then
-            local e = EnsureSummaryEntry(sum, rv.player)
-            e.rCnt = e.rCnt + 1
-            if rv.rev > e.rRev then e.rRev = rv.rev end
-            e.rDig = (e.rDig + HashRec(rv.id, rv.rev)) % DIGEST_MOD
-        end
+        local e = EnsureSummaryEntry(sum, rv.player)
+        e.rCnt = e.rCnt + 1
+        if rv.rev > e.rRev then e.rRev = rv.rev end
+        e.rDig = (e.rDig + HashRec(rv.id, rv.rev)) % DIGEST_MOD
     end
     return sum
 end
@@ -593,6 +593,8 @@ function Comm:SendSummary(channel, target)
             peerSyncCap[target] = math.max(peerSyncCap[target] or 0, t + SYNC_WINDOW_MAX)
         end
     end
+    -- Unknown to v0.7 and older, which ignore it and keep sending relays that I refuse.
+    if ns:GetRelayTrust() == "none" then EnqueueRaw("2N", channel, target) end
     EnqueueRaw("2E", channel, target, ArmSyncWindow)
 end
 
@@ -641,12 +643,24 @@ function Comm:Hello(force)
     self:SendSummary("GUILD")
 end
 
+-- Nothing queued, pending or half received from the previous guild may reach the new one.
+function Comm:OnGuildChanged()
+    guildEpoch = guildEpoch + 1
+    guildQ = { head = 1, tail = 0 }
+    whisperQ = { head = 1, tail = 0 }
+    for _, t in ipairs({ partialSummary, chunkBuffers, lastReconcile, pendingReconcile, peerSyncUntil, peerSyncCap }) do
+        wipe(t)
+    end
+    globalSyncUntil, globalSyncCap = -1, -1
+    lastHello = -1000 -- the new guild gets its hello right away
+end
+
 ---------------------------------------------------------------------------
 -- Reconciliation
 ---------------------------------------------------------------------------
 local function SortByRev(a, b) return a.rev < b.rev end
 
-function Comm:Reconcile(sender, theirs, fromGuild)
+function Comm:Reconcile(sender, theirs, fromGuild, noRelay)
     if ns.IS_FOREVER and not ns.meResolved then return end
     local store = ns:GuildStore()
     if not store then return end
@@ -662,16 +676,17 @@ function Comm:Reconcile(sender, theirs, fromGuild)
         if pend then
             pend.theirs = theirs
             pend.fromGuild = pend.fromGuild or fromGuild
+            pend.noRelay = noRelay
             return
         end
-        pendingReconcile[rkey] = { theirs = theirs, fromGuild = fromGuild }
+        pendingReconcile[rkey] = { theirs = theirs, fromGuild = fromGuild, noRelay = noRelay }
         if C_Timer and C_Timer.After then
             C_Timer.After(RECONCILE_COOLDOWN - (now - last), function()
                 local p = pendingReconcile[rkey]
                 pendingReconcile[rkey] = nil
                 if p then
                     lastReconcile[rkey] = nil
-                    Comm:Reconcile(sender, p.theirs, p.fromGuild)
+                    Comm:Reconcile(sender, p.theirs, p.fromGuild, p.noRelay)
                 end
             end)
         end
@@ -684,6 +699,9 @@ function Comm:Reconcile(sender, theirs, fromGuild)
 
     local mine = BuildSummary()
     local slotsToSend, eventsToSend, rsvpsToSend = {}, {}, {}
+    local function CanSend(rec, owner)
+        return Sendable(rec, owner) and (not noRelay or owner == ns.me)
+    end
 
     for _, r in pairs(store.slots) do
         local t = theirs[r.author]
@@ -691,7 +709,7 @@ function Comm:Reconcile(sender, theirs, fromGuild)
         local tRev = t and t.sRev or 0
         local tCnt = t and t.sCnt or 0
         local digDiff = t and t.sDig ~= nil and m and m.sDig ~= t.sDig
-        if Sendable(r, r.author) and (r.rev > tRev or (m and tCnt < m.sCnt) or digDiff) then
+        if CanSend(r, r.author) and (r.rev > tRev or (m and tCnt < m.sCnt) or digDiff) then
             slotsToSend[#slotsToSend + 1] = r
         end
     end
@@ -702,7 +720,7 @@ function Comm:Reconcile(sender, theirs, fromGuild)
         local tRev = t and t.eRev or 0
         local tCnt = t and t.eCnt or 0
         local digDiff = t and t.eDig ~= nil and m and m.eDig ~= t.eDig
-        if Sendable(ev, ev.author) and (ev.rev > tRev or (m and tCnt < m.eCnt) or digDiff) then
+        if CanSend(ev, ev.author) and (ev.rev > tRev or (m and tCnt < m.eCnt) or digDiff) then
             eventsToSend[#eventsToSend + 1] = ev
         end
     end
@@ -713,7 +731,7 @@ function Comm:Reconcile(sender, theirs, fromGuild)
         local tRev = t and t.rRev or 0
         local tCnt = t and t.rCnt or 0
         local digDiff = t and t.rDig ~= nil and m and m.rDig ~= t.rDig
-        if Sendable(rv, rv.player) and (rv.rev > tRev or (m and tCnt < m.rCnt) or digDiff) then
+        if CanSend(rv, rv.player) and (rv.rev > tRev or (m and tCnt < m.rCnt) or digDiff) then
             rsvpsToSend[#rsvpsToSend + 1] = rv
         end
     end
@@ -725,8 +743,9 @@ function Comm:Reconcile(sender, theirs, fromGuild)
         table.sort(eventsToSend, SortByRev)
         table.sort(rsvpsToSend, SortByRev)
 
+        local epoch = guildEpoch
         local function Dispatch()
-            if ns:IsPlayerOnline(sender) == false then return end
+            if epoch ~= guildEpoch or ns:IsPlayerOnline(sender) == false then return end
             -- Order matters: send slots & events before RSVPs so events exist before check-ins.
             SendBatch("2l", EncodeSlot, slotsToSend, "WHISPER", sender)
             SendBatch("2v", EncodeEvent, eventsToSend, "WHISPER", sender)
@@ -744,12 +763,13 @@ function Comm:Reconcile(sender, theirs, fromGuild)
     -- If the sender has data we lack (higher rev, higher count, or different digest), whisper our summary once.
     if fromGuild then
         local needFromThem = false
+        local trusted = ns:IsRelayTrusted(sender) -- otherwise I would refuse all but its own records
         for owner, t in pairs(theirs) do
             local m = mine[owner]
-            if not m
+            if (trusted or owner == sender) and (not m
                 or m.sRev < t.sRev or m.sCnt < t.sCnt or (t.sDig ~= nil and m.sDig ~= t.sDig)
                 or m.eRev < t.eRev or m.eCnt < t.eCnt or (t.eDig ~= nil and m.eDig ~= t.eDig)
-                or m.rRev < t.rRev or m.rCnt < t.rCnt or (t.rDig ~= nil and m.rDig ~= t.rDig)
+                or m.rRev < t.rRev or m.rCnt < t.rCnt or (t.rDig ~= nil and m.rDig ~= t.rDig))
             then
                 needFromThem = true
                 break
@@ -834,13 +854,33 @@ local RECORD_KINDS = {
     ["2c"] = { decode = DecodeRSVP, apply = "ApplyRSVP", owner = "player", relay = true },
 }
 
+-- Keyed per channel: a peer's GUILD hello and WHISPER reply can interleave; sharing
+-- one buffer made the second "2E" reconcile against an empty summary (full dump).
+local function OpenSummary(sender, channel)
+    local key = sender .. "|" .. channel
+    local now = GetTime()
+    CleanupStaleChunks(now)
+    local ps = partialSummary[key]
+    if not ps then
+        ps = { ts = now, firstTs = now, n = 0, sum = {} }
+        partialSummary[key] = ps
+    else
+        ps.ts = now
+    end
+    return ps
+end
+
 function Comm:ProcessFrame(msg, channel, sender)
     if msg == "2E" then
         local key = sender .. "|" .. channel
         local ps = partialSummary[key]
         local theirs = ps and ps.sum or {}
         partialSummary[key] = nil
-        self:Reconcile(sender, theirs, channel == "GUILD")
+        self:Reconcile(sender, theirs, channel == "GUILD", ps and ps.noRelay)
+        return
+    end
+    if msg == "2N" then
+        OpenSummary(sender, channel).noRelay = true
         return
     end
     if #msg < 3 or msg:sub(3, 3) ~= "~" then return end
@@ -885,18 +925,7 @@ function Comm:ProcessFrame(msg, channel, sender)
     end
 
     if tag == "2S" or tag == "2D" then
-        -- Keyed per channel: a peer's GUILD hello and WHISPER reply can interleave; sharing
-        -- one buffer made the second "2E" reconcile against an empty summary (full dump).
-        local key = sender .. "|" .. channel
-        local now = GetTime()
-        CleanupStaleChunks(now)
-        local ps = partialSummary[key]
-        if not ps then
-            ps = { ts = now, firstTs = now, n = 0, sum = {} }
-            partialSummary[key] = ps
-        else
-            ps.ts = now
-        end
+        local ps = OpenSummary(sender, channel)
         local sum = ps.sum
         if tag == "2S" then
             for pair in body:gmatch("[^~]+") do
@@ -959,6 +988,9 @@ function Comm:OnMessage(prefix, msg, channel, sender)
             next(ns.roster) == nil and "roster not loaded yet" or "name not found")
         return
     end
+    -- Proof of presence: the cached roster can lag behind a login, and replies to a guildmate
+    -- listed offline are dropped. The next roster update stays authoritative.
+    if ns.roster[sender] then ns.rosterOnline[sender] = true end
     if msg:sub(1, 1) ~= "2" then return end -- Ignore legacy v0.1 frames cleanly
     ns.lastSyncActivity = GetTime() -- footer "Syncing..." indicator
 

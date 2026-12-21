@@ -3,7 +3,7 @@
 local ADDON, ns = ...
 local L = ns.L
 
-ns.VERSION = "0.7.1"
+ns.VERSION = "1.0.0"
 ns.SCHEMA_VERSION = 2
 ns.PREFIX = "SchedWoW" -- Addon message prefix (max 16 chars)
 ns.LOGO = "Interface\\AddOns\\" .. ADDON .. "\\Media\\Logo" -- 128x128 circular TGA crest (portrait, minimap, addon list)
@@ -497,7 +497,7 @@ function ns.FormatGuildAnnouncement(ev, roster)
         roster.roleCounts[ns.ROLE_DPS] or 0, L.ROLE_DPS_SHORT)
     local line = string.format("[ScheduleWoW] %s - %s (%s: %s) - %s", title, when, countPart, rolesPart, L.ANNOUNCE_HINT)
     if ev.note and ev.note ~= "" then
-        local extra = " | " .. ev.note
+        local extra = " - " .. ev.note -- never "|": SendChatMessage refuses it as an escape code
         if #line + #extra <= ANNOUNCE_MAX_BYTES then line = line .. extra end
     end
     return TruncateBytesUTF8(line, ANNOUNCE_MAX_BYTES)
@@ -988,6 +988,7 @@ function ns:ApplyEvent(ev, sender, isRelay)
     if not self.demoStore and ev.author == self.me and ev.rev > self.db.lastRev then
         self.db.lastRev = ev.rev
     end
+    if cur then ns.Alerts:OnEventChanged(cur, ev) end
     return true
 end
 
@@ -1039,6 +1040,116 @@ function ns:ApplyRSVP(rv, sender, isRelay)
         self.db.lastRev = rv.rev
     end
     return true
+end
+
+---------------------------------------------------------------------------
+-- Alerts for the events I signed up for (local chat only): reminder before the start, notice when
+-- the organizer moves or cancels one (db.alertsOff turns them off), and one line at login
+-- (db.recapOff, /sw recap).
+---------------------------------------------------------------------------
+local Alerts = {}
+ns.Alerts = Alerts
+
+local REMIND_BEFORE = 15 * 60
+local ALERT_DELAY = 10
+local WEEK = 7 * 86400
+local ALERT_SOUND = SOUNDKIT and SOUNDKIT.ALARM_CLOCK_WARNING_3 or 12889
+
+function Alerts:PlaySound()
+    if PlaySound then PlaySound(ALERT_SOUND) end
+end
+
+local function MyAnswer(eventId)
+    local rsvps = ns:RSVPs()
+    local rv = rsvps and rsvps[eventId .. "|" .. tostring(ns.me)]
+    return rv and not rv.deleted and rv or nil
+end
+
+local function AlertDate(ts)
+    return ns.Theme.DayHeader(ts) .. " " .. ns.Theme.HM(ts)
+end
+
+-- `old` was just replaced by `new` (a live change, or one made while I was offline). Changes made
+-- in a row end up in one line: an organizer cannot fill my chat by moving an event back and forth.
+local pendingChange = {} -- event id -> the record before the first of these changes
+function Alerts:OnEventChanged(old, new)
+    if ns.demoStore or old.deleted or new.author == ns.me or pendingChange[new.id] then return end
+    if not new.deleted and new.startTs == old.startTs then return end
+    -- Checked now: Prune drops the check-ins of a cancelled event, maybe before the delay ends.
+    local rv = MyAnswer(new.id)
+    if not rv or rv.status ~= "yes" then return end
+    pendingChange[new.id] = old
+    C_Timer.After(ALERT_DELAY, function()
+        pendingChange[new.id] = nil
+        local events = ns:Events()
+        local current = events and events[new.id]
+        if current then self:ShowChange(old, current) end
+    end)
+end
+
+function Alerts:ShowChange(old, new)
+    if self:IsOff() or old.endTs <= GetServerTime() then return end
+    if new.deleted then
+        ns.Feedback(string.format(L.ALERT_CANCELLED, ns.GetEventTitle(old), AlertDate(old.startTs), new.author), "error")
+    elseif new.startTs ~= old.startTs then
+        ns.Feedback(string.format(L.ALERT_MOVED, ns.GetEventTitle(new), AlertDate(new.startTs), AlertDate(old.startTs)), "info")
+    end
+end
+
+function Alerts:IsOff()
+    return not ns.db or ns.db.alertsOff == true or ns.demoStore ~= nil
+end
+
+function Alerts:SetOn(on)
+    ns.db.alertsOff = not on or nil
+    if on then self:PlaySound() end -- lets the player hear what a reminder sounds like
+end
+
+function Alerts:ToggleRecap()
+    ns.db.recapOff = not ns.db.recapOff or nil
+end
+
+-- Every 30 s. Waits for the guild, and on Forever for my full name (my sign-ups are stored under it).
+function Alerts:Tick()
+    if not ns.db or ns.demoStore or not ns.me or (ns.IS_FOREVER and not ns.meResolved) then return end
+    local events = ns:Events()
+    if not events then return end
+    local now = GetServerTime()
+
+    -- Reminders already shown, kept across /reload: check-in id -> start time it was shown for.
+    local shown = ns.db.reminded or {}
+    ns.db.reminded = shown
+    for id, startTs in pairs(shown) do
+        if startTs <= now then shown[id] = nil end
+    end
+
+    local week, open = 0, 0
+    for _, ev in pairs(events) do
+        local left = ev.startTs - now
+        if not ev.deleted and left > 0 then
+            local rv = MyAnswer(ev.id)
+            if left < WEEK then
+                week = week + 1
+                if not rv then open = open + 1 end
+            end
+            if not self:IsOff() and rv and rv.status == "yes" and left <= REMIND_BEFORE and shown[rv.id] ~= ev.startTs then
+                shown[rv.id] = ev.startTs
+                if rv.updatedAt < ev.startTs - REMIND_BEFORE then -- not when I have just signed up
+                    ns.Feedback(string.format(L.ALERT_SOON, ns.GetEventTitle(ev), math.ceil(left / 60), ns.Theme.HM(ev.startTs)), "info")
+                    self:PlaySound()
+                end
+            end
+        end
+    end
+
+    if self.loginLine then
+        self.loginLine = nil
+        if week > 0 and not ns.db.recapOff then
+            ns.Print(string.format(L.ALERT_WEEK, week)
+                .. (open > 0 and " " .. string.format(L.ALERT_WEEK_OPEN, open) or "")
+                .. " " .. L.ALERT_WEEK_HINT)
+        end
+    end
 end
 
 ---------------------------------------------------------------------------
@@ -1791,6 +1902,67 @@ function GroupInvite:OnRosterUpdate()
     self:TryConvertToRaid()
 end
 
+-- Picks up to `room` players of `candidates` (check-ins) for a 5-player dungeon. Seats are filled in
+-- the order tank, healer, 3 DPS by whoever signed up first and can play the role; a flexible player
+-- moves to another seat when that lets a specialist in (augmenting paths). `grouped` are the
+-- check-ins of players already in the party: they keep their seat. Any room left goes to the
+-- remaining sign-ups. "First" is the time of the last answer, the only one stored.
+local DUNGEON_SEATS = { ns.ROLE_TANK, ns.ROLE_HEAL, ns.ROLE_DPS, ns.ROLE_DPS, ns.ROLE_DPS }
+local function PickDungeonParty(candidates, grouped, room)
+    table.sort(candidates, function(a, b)
+        if a.rev ~= b.rev then return a.rev < b.rev end
+        return a.player < b.player
+    end)
+    local seatOf, holder = {}, {} -- check-in -> seat index, seat index -> check-in
+
+    local function SeatPlayer(rv, seen)
+        for seat, role in ipairs(DUNGEON_SEATS) do
+            if not seen[seat] and ns.HasBit(rv.roles, role) then
+                seen[seat] = true
+                if not holder[seat] or SeatPlayer(holder[seat], seen) then
+                    holder[seat], seatOf[rv] = rv, seat
+                    return true
+                end
+            end
+        end
+        return false
+    end
+    for _, rv in ipairs(grouped) do SeatPlayer(rv, {}) end
+
+    local pool = {}
+    for _, rv in ipairs(grouped) do pool[#pool + 1] = rv end
+    for _, rv in ipairs(candidates) do pool[#pool + 1] = rv end
+    local function FillSeat(seat, seen)
+        -- Move a seated player only when nobody without a seat can take this one.
+        for _, seated in ipairs({ false, true }) do
+            for _, rv in ipairs(pool) do
+                local previous = seatOf[rv]
+                if (previous ~= nil) == seated and not seen[rv] and ns.HasBit(rv.roles, DUNGEON_SEATS[seat]) then
+                    seen[rv] = true
+                    if not previous or FillSeat(previous, seen) then
+                        holder[seat], seatOf[rv] = rv, seat
+                        return true
+                    end
+                end
+            end
+        end
+        return false
+    end
+    local picked = 0
+    for seat = 1, #DUNGEON_SEATS do
+        if picked >= room then break end
+        if not holder[seat] and FillSeat(seat, {}) then picked = picked + 1 end
+    end
+
+    local party = {}
+    for _, seated in ipairs({ true, false }) do
+        for _, rv in ipairs(candidates) do
+            if (seatOf[rv] ~= nil) == seated and #party < room then party[#party + 1] = rv end
+        end
+    end
+    return party
+end
+
 function GroupInvite:InviteEventPresent(eventId)
     if ns.demoStore then
         ns.Feedback(L.DEMO_BLOCKED, "error")
@@ -1810,7 +1982,7 @@ function GroupInvite:InviteEventPresent(eventId)
             if ns:IsPlayerOnline(rv.player) == false then
                 skippedOffline = skippedOffline + 1
             else
-                toInvite[#toInvite + 1] = rv.player
+                toInvite[#toInvite + 1] = rv
             end
         end
     end
@@ -1828,15 +2000,20 @@ function GroupInvite:InviteEventPresent(eventId)
             ns.Feedback(L.INVITE_DUNGEON_FULL, "info")
             return 0
         end
-        while #toInvite > room do
-            table.remove(toInvite)
+        local grouped = {}
+        for _, list in ipairs({ roster.yes, roster.maybe }) do
+            for _, rv in ipairs(list) do
+                if inGroupSet[rv.player] then grouped[#grouped + 1] = rv end
+            end
         end
+        toInvite = PickDungeonParty(toInvite, grouped, room)
         cappedForDungeon = true
     end
 
     self:Stop()
     local totalToInvite = #toInvite
-    self.pending = toInvite
+    self.pending = {}
+    for i, rv in ipairs(toInvite) do self.pending[i] = rv.player end
     local total = currentSize + totalToInvite
     self.needRaid = (not isDungeon) and (total > 5) and not inRaid
     if cappedForDungeon then
@@ -1962,7 +2139,26 @@ function ns:IsPlayerOnline(name)
 end
 
 local lastRosterCount = -1
+-- True when the character left its guild or joined another one since the last call; everything the
+-- sync still held for the previous guild is dropped. Compares the guild name alone, ignored while
+-- it is not loaded: the realm and faction parts of GuildKey() can be missing on a loading screen.
+local function DetectGuildChange()
+    local changed
+    if not (IsInGuild and IsInGuild()) then
+        ns.rosterGuild = nil
+        changed = true
+    else
+        local name = GetGuildInfo and GetGuildInfo("player")
+        if not name or name == "" then return false end
+        changed = ns.rosterGuild ~= nil and ns.rosterGuild ~= name
+        ns.rosterGuild = name
+    end
+    if changed and ns.Comm then ns.Comm:OnGuildChanged() end
+    return changed
+end
+
 function ns:UpdateRoster()
+    DetectGuildChange() -- this event may come before PLAYER_GUILD_UPDATE
     if ns.IsDebug() then
         local n = GetNumGuildMembers and GetNumGuildMembers() or 0
         if n ~= lastRosterCount then
@@ -2017,8 +2213,8 @@ function ns:UpdateRoster()
 end
 
 ---------------------------------------------------------------------------
--- Full character name. Forever: UnitName("player") is the first name only ("William") while
--- addon message senders and the guild roster carry the full name ("William Grimwell"). Peers
+-- Full character name. Forever: UnitName("player") is the first name only ("Robin") while
+-- addon message senders and the guild roster carry the full name ("Robin Valfort"). Peers
 -- only accept records whose author equals the sender, so `ns.me` must be the full name.
 -- v0.4.1 and older stored records under first names: they are renamed, never deleted
 -- (SavedVariables are shared by every character of the account).
@@ -2150,6 +2346,7 @@ if CreateFrame then
     local evFrame = CreateFrame("Frame")
     evFrame:RegisterEvent("ADDON_LOADED")
     evFrame:RegisterEvent("PLAYER_LOGIN")
+    evFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
     evFrame:RegisterEvent("PLAYER_GUILD_UPDATE")
     evFrame:RegisterEvent("GUILD_ROSTER_UPDATE")
     evFrame:RegisterEvent("GROUP_ROSTER_UPDATE")
@@ -2185,23 +2382,45 @@ if CreateFrame then
                     if ns.Comm then ns.Comm:Hello() end
                     ns:Refresh()
                 end)
+                C_Timer.NewTicker(30, function() ns.Alerts:Tick() end)
             end
             if ns.Integration then ns.Integration:Init() end
             ns.Print(string.format(L.LOADED, ns.VERSION))
 
+        elseif event == "PLAYER_ENTERING_WORLD" then
+            local isLogin = ... -- false on /reload and loading screens
+            if isLogin then ns.Alerts.loginLine = true end -- shown by the next Tick, once synced
+
         elseif event == "PLAYER_GUILD_UPDATE" then
             local unit = ...
             if unit == nil or unit == "player" then
-                -- Immediately invalidate cached guild roster so former guildmates cannot whisper
-                -- or inject relays while the new guild roster is loading.
-                wipe(ns.roster)
-                wipe(ns.rosterOnline)
-                wipe(ns.rosterRank)
-                wipe(ns.rosterRankName)
-                if C_GuildInfo and C_GuildInfo.GuildRoster then
-                    C_GuildInfo.GuildRoster()
-                elseif GuildRoster then
-                    GuildRoster()
+                -- Immediately invalidate the cached roster on a guild change, so former guildmates
+                -- cannot whisper or inject relays while the new one is loading. This event also
+                -- fires on plain loading screens, where the roster is still good.
+                if DetectGuildChange() then
+                    wipe(ns.roster)
+                    wipe(ns.rosterOnline)
+                    wipe(ns.rosterRank)
+                    wipe(ns.rosterRankName)
+                end
+                local function RequestRoster()
+                    if C_GuildInfo and C_GuildInfo.GuildRoster then
+                        C_GuildInfo.GuildRoster()
+                    elseif GuildRoster then
+                        GuildRoster()
+                    end
+                end
+                RequestRoster()
+                -- The client ignores a request made less than 10 s after the previous one, and
+                -- without a roster the replies to my hello are refused: ask again, then say hello.
+                if next(ns.roster) == nil and IsInGuild and IsInGuild() and C_Timer and C_Timer.After then
+                    C_Timer.After(11, function()
+                        if next(ns.roster) ~= nil or not IsInGuild() then return end
+                        RequestRoster()
+                        C_Timer.After(2, function()
+                            if ns.Comm then ns.Comm:Hello(true) end
+                        end)
+                    end)
                 end
                 if C_Timer and C_Timer.After then
                     C_Timer.After(2, function()
@@ -2336,6 +2555,13 @@ if SlashCmdList then
         end
         if msg == "help" or msg == "guide" then
             if ns.UI and ns.UI.OpenHelp then ns.UI:OpenHelp() end
+            return
+        end
+        if msg == "recap" then
+            if ns.db then
+                ns.Alerts:ToggleRecap()
+                ns.Print(ns.db.recapOff and L.RECAP_OFF or L.RECAP_ON)
+            end
             return
         end
         if msg == "minimap" then

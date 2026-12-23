@@ -3,7 +3,7 @@
 local ADDON, ns = ...
 local L = ns.L
 
-ns.VERSION = "1.0.0"
+ns.VERSION = "1.1.0"
 ns.SCHEMA_VERSION = 2
 ns.PREFIX = "SchedWoW" -- Addon message prefix (max 16 chars)
 ns.LOGO = "Interface\\AddOns\\" .. ADDON .. "\\Media\\Logo" -- 128x128 circular TGA crest (portrait, minimap, addon list)
@@ -324,11 +324,12 @@ function ns.GetClassColorHex(classToken)
     return string.format("%02x%02x%02x", math.floor(r * 255 + 0.5), math.floor(g * 255 + 0.5), math.floor(b * 255 + 0.5))
 end
 
-function ns.FormatPlayerName(name, classToken, level)
+-- levelTag / levelHex: optional replacement for the "[17]" prefix text and its color.
+function ns.FormatPlayerName(name, classToken, level, levelTag, levelHex)
     local hex = ns.GetClassColorHex(classToken)
     local colored = "|cff" .. hex .. tostring(name or "?") .. "|r"
     if level and level > 0 then
-        return "|cffc7b88a[" .. tostring(level) .. "]|r " .. colored
+        return "|cff" .. (levelHex or "c7b88a") .. "[" .. (levelTag or tostring(level)) .. "]|r " .. colored
     end
     return colored
 end
@@ -464,6 +465,42 @@ function ns.GetEventMaxSize(ev)
     return size
 end
 
+-- Level range of the event's instances ("15-22", "13-18 / 58-60"), or nil when it has none
+-- (custom event, "any dungeon").
+function ns.GetEventLevelText(ev)
+    local parts = {}
+    for i, r in ipairs(ns.Instances:GetLevelRanges(ns.GetEventInstances(ev))) do
+        parts[i] = ns.Instances:GetLevelText(r)
+    end
+    if #parts == 0 then return nil end
+    return table.concat(parts, " / ")
+end
+
+-- How a level fits a list of instances: "ok" (at least one matches), "low" (below all of them) or
+-- "high" (above at least one, none matches). nil when the level or the range is unknown.
+-- Also returns the lowest level required.
+function ns.GetLevelFit(instanceIds, level)
+    local ranges = ns.Instances:GetLevelRanges(instanceIds)
+    level = tonumber(level) or 0
+    if #ranges == 0 or level <= 0 then return nil end
+    local need = ranges[1].minLevel
+    if level < need then return "low", need end
+    for _, r in ipairs(ranges) do
+        if level >= r.minLevel and level <= r.maxLevel then return "ok", need end
+    end
+    return "high", need
+end
+
+function ns.GetEventLevelFit(ev, level)
+    return ns.GetLevelFit(ns.GetEventInstances(ev), level)
+end
+
+-- Event title followed by its level range, for texts read outside the addon.
+local function TitleWithLevel(ev)
+    local range = ns.GetEventLevelText(ev)
+    return ns.GetEventTitle(ev) .. (range and (" " .. string.format(L.EVENT_LEVEL_TAG, range)) or "")
+end
+
 -- Chat messages are capped in BYTES (255), not characters: cut on a UTF-8 boundary.
 local ANNOUNCE_MAX_BYTES = 245
 local function TruncateBytesUTF8(str, maxBytes)
@@ -482,7 +519,7 @@ ns.TruncateBytesUTF8 = TruncateBytesUTF8
 function ns.FormatGuildAnnouncement(ev, roster)
     if not ev then return "" end
     roster = roster or ns:GetEventRoster(ev.id)
-    local title = ns.GetEventTitle(ev)
+    local title = TitleWithLevel(ev)
     local when
     if ns.Theme and ns.Theme.LongDate and ns.Theme.HM then
         when = ns.Theme.LongDate(ev.startTs) .. " " .. ns.Theme.HM(ev.startTs) .. "-" .. ns.Theme.HM(ev.endTs)
@@ -513,7 +550,7 @@ end
 function ns.FormatDiscordExport(ev, roster)
     if not ev then return "" end
     roster = roster or ns:GetEventRoster(ev.id)
-    local title = NoDiscordMentions(ns.GetEventTitle(ev))
+    local title = NoDiscordMentions(TitleWithLevel(ev))
     local size = ns.GetEventMaxSize(ev)
     local head = size and string.format("**%s** (%d/%d)", title, #roster.yes, size) or string.format("**%s** (%d)", title, #roster.yes)
     local lines = {
@@ -2125,6 +2162,7 @@ end
 ns.roster = {}
 ns.rosterOnline = {}   -- normalized name -> true when currently online in guild roster
 ns.rosterRank = {}     -- normalized name -> guild rank index (0 = Guild Master)
+ns.rosterLevel = {}    -- normalized name -> current character level
 ns.rosterRankName = {} -- rank index -> rank name (fallback when GuildControl API is missing)
 
 -- true = online, false = known guild member confirmed offline, nil = unknown (roster not loaded or not listed)
@@ -2136,6 +2174,18 @@ function ns:IsPlayerOnline(name)
     end
     if not self.roster[name] then return nil end
     return self.rosterOnline[name] == true
+end
+
+-- Current level of a player: mine from the game, a guildmate's from the guild roster. `recorded`
+-- (the level saved with their sign-up, maybe days ago) is only used when the roster has none.
+function ns:GetPlayerLevel(name, recorded)
+    if name == self.me then
+        local _, level = ns.GetPlayerMeta()
+        if level > 0 then return level end
+    elseif not self.demoStore and self.rosterLevel[name] then
+        return self.rosterLevel[name]
+    end
+    return recorded or 0
 end
 
 local lastRosterCount = -1
@@ -2170,6 +2220,7 @@ function ns:UpdateRoster()
     wipe(self.rosterOnline)
     wipe(self.rosterRank)
     wipe(self.rosterRankName)
+    wipe(self.rosterLevel)
     local myGuid = UnitGUID and UnitGUID("player")
     local short = self.shortMe
     local myLevel = UnitLevel and UnitLevel("player")
@@ -2184,6 +2235,8 @@ function ns:UpdateRoster()
         if norm then
             self.roster[norm] = true
             if isOnline then self.rosterOnline[norm] = true end
+            local lvl = tonumber(level)
+            if lvl and lvl > 0 then self.rosterLevel[norm] = lvl end
             if guid then anyGuid = true end
             if myGuid and guid == myGuid then
                 byGuid = norm
@@ -2402,6 +2455,7 @@ if CreateFrame then
                     wipe(ns.rosterOnline)
                     wipe(ns.rosterRank)
                     wipe(ns.rosterRankName)
+                    wipe(ns.rosterLevel)
                 end
                 local function RequestRoster()
                     if C_GuildInfo and C_GuildInfo.GuildRoster then

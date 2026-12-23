@@ -40,6 +40,50 @@ local function EventSize(ev)
     return ns.GetEventMaxSize(ev)
 end
 
+-- Level fit of a player for an event: colors, always paired with words or a sign.
+local FIT_HEX = { ok = "YES", low = "NO", high = "MAYBE" }
+local FIT_LABEL = { ok = "LEVEL_FIT_OK", low = "LEVEL_FIT_LOW", high = "LEVEL_FIT_HIGH" }
+local FIT_SHORT = { low = "LEVEL_SHORT_LOW", high = "LEVEL_SHORT_HIGH" }
+local FIT_SIGN = { low = "-", high = "+" }
+local FIT_ROSTER = { low = "LEVEL_ROSTER_LOW", high = "LEVEL_ROSTER_HIGH" }
+
+local function MyLevel()
+    local _, level = ns.GetPlayerMeta()
+    return level
+end
+
+-- "Lvl 15-22 - your level fits (17)" (short: "Lvl 15-22 - too low"), colored by my own level;
+-- nil when the event has no level range.
+local function EventLevelLine(ev, short)
+    local range = ns.GetEventLevelText(ev)
+    if not range then return nil end
+    local text = string.format(L.EVENT_LEVEL, range)
+    local level = MyLevel()
+    local fit = ns.GetEventLevelFit(ev, level)
+    if not fit then return text end
+    if not short then
+        text = text .. " - " .. string.format(L[FIT_LABEL[fit]], level)
+    elseif FIT_SHORT[fit] then
+        text = text .. " - " .. L[FIT_SHORT[fit]]
+    end
+    return Theme.Color(FIT_HEX[fit], text)
+end
+
+-- Tooltip lines: the event's range, then each instance when there is a choice.
+local function AddLevelLines(ev)
+    local line = EventLevelLine(ev)
+    if not line then return end
+    GameTooltip:AddLine(line, 1, 1, 1)
+    local ids = ns.GetEventInstances(ev)
+    if #ids < 2 then return end
+    for _, id in ipairs(ids) do
+        local fit = ns.GetLevelFit({ id }, MyLevel())
+        local text = ns.Instances:GetLevelText(ns.Instances:Get(id))
+        if FIT_SHORT[fit] then text = text .. " - " .. L[FIT_SHORT[fit]] end
+        GameTooltip:AddLine("  " .. ns.Instances:GetName(id) .. ": " .. Theme.Color(FIT_HEX[fit] or "WHITE", text), 0.85, 0.88, 0.94)
+    end
+end
+
 local function ApplyShadow(fs)
     if fs and fs.SetShadowColor then
         fs:SetShadowColor(0, 0, 0, 0.9)
@@ -192,6 +236,7 @@ function EventsUI:CreateEventCard()
         GameTooltip:AddLine(titleLine, 1, 0.82, 0)
         GameTooltip:AddLine(Theme.LongDate(ev.startTs) .. ", " .. Theme.HM(ev.startTs) .. " - " .. Theme.HM(ev.endTs), 1, 1, 1)
         GameTooltip:AddLine(string.format(L.EVENT_ORGANIZER, ns.FormatPlayerName(ev.author, ev.class, ev.level)), 0.85, 0.88, 0.94)
+        AddLevelLines(ev)
         if ev.note and ev.note ~= "" then
             GameTooltip:AddLine(ev.note, 0.92, 0.86, 0.68, true)
         end
@@ -215,9 +260,27 @@ end
 function EventsUI:QuickCheckin(eventId, status)
     local my = ns:GetEventRoster(eventId).myRsvp
     local roles = (my and my.roles and my.roles > 0) and my.roles or (ns.db.lastRoles or ns.ROLE_DPS)
-    if ns:SetMyRSVP(eventId, status, roles) then
-        self.ui:Notify(string.format(L.CHECKIN_SAVED, StatusText(status)), "success")
+    self:ConfirmLevel(eventId, status, function()
+        if ns:SetMyRSVP(eventId, status, roles) then
+            self.ui:Notify(string.format(L.CHECKIN_SAVED, StatusText(status)), "success")
+        end
+    end)
+end
+
+-- Runs `commit`, after a confirmation when I am signing up below the event's level. Not asked
+-- again while I am signed up (switching between "yes" and "maybe").
+function EventsUI:ConfirmLevel(eventId, status, commit)
+    local events = ns:Events()
+    local ev = events and events[eventId]
+    local my = ns:GetEventRoster(eventId).myRsvp
+    local signedUp = my and (my.status == "yes" or my.status == "maybe")
+    local level = MyLevel()
+    local fit, need = ns.GetEventLevelFit(ev, level)
+    if status == "no" or signedUp or fit ~= "low" then
+        commit()
+        return
     end
+    Theme.Confirm(string.format(L.LEVEL_CONFIRM, ns.GetEventTitle(ev), need, level), commit)
 end
 
 function EventsUI:OpenQuickMenu(card)
@@ -382,6 +445,30 @@ function EventsUI:CreateSidePanel(parent)
     self.detWhen:SetWidth(SIDE_W - 36)
     self.detWhen:SetJustifyH("LEFT")
     ApplyShadow(self.detWhen)
+
+    -- Level range and whether mine fits (hidden for events without a range)
+    self.detLevel = Theme.Font(hdr, "GameFontHighlightSmall")
+    self.detLevel:SetPoint("TOPLEFT", self.detWhen, "BOTTOMLEFT", 0, -2)
+    self.detLevel:SetWidth(SIDE_W - 36)
+    self.detLevel:SetJustifyH("LEFT")
+    self.detLevel:SetWordWrap(false)
+    ApplyShadow(self.detLevel)
+
+    -- Hover: full text, and the range of each instance when there is a choice.
+    local levelHover = CreateFrame("Frame", nil, hdr)
+    levelHover:SetAllPoints(self.detLevel)
+    levelHover:EnableMouse(true)
+    levelHover:SetScript("OnEnter", function(selfH)
+        local events = ns:Events()
+        local ev = events and events[EventsUI.selectedEventId]
+        if not ev then return end
+        GameTooltip:SetOwner(selfH, "ANCHOR_NONE")
+        GameTooltip:SetPoint("TOPLEFT", selfH, "BOTTOMLEFT", -4, -2)
+        AddLevelLines(ev)
+        GameTooltip:Show()
+    end)
+    levelHover:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    self.detLevelHover = levelHover
 
     self.detAuthor = Theme.Font(hdr, "GameFontHighlightSmall", { 0.84, 0.86, 0.90 })
     self.detAuthor:SetPoint("TOPLEFT", self.detWhen, "BOTTOMLEFT", 0, -2)
@@ -566,6 +653,12 @@ function EventsUI:CreateOverviewRow()
     row.counts = Theme.Font(row, "GameFontHighlightSmall", C.TEXT_LIGHT)
     row.counts:SetPoint("BOTTOMRIGHT", -6, 4)
 
+    row.level = Theme.Font(row, "GameFontHighlightSmall", C.TEXT_LIGHT)
+    row.level:SetPoint("BOTTOMLEFT", 8, 4)
+    row.level:SetPoint("BOTTOMRIGHT", row.counts, "BOTTOMLEFT", -6, 0)
+    row.level:SetJustifyH("LEFT")
+    row.level:SetWordWrap(false)
+
     row:RegisterForClicks("LeftButtonUp", "RightButtonUp")
     row:SetScript("OnClick", function(selfRow, button)
         if not selfRow.ev then return end
@@ -590,6 +683,7 @@ function EventsUI:CreateOverviewRow()
         GameTooltip:AddLine(titleLine, 1, 0.82, 0)
         GameTooltip:AddLine(Theme.LongDate(ev.startTs) .. ", " .. Theme.HM(ev.startTs) .. " - " .. Theme.HM(ev.endTs), 1, 1, 1)
         GameTooltip:AddLine(string.format(L.EVENT_ORGANIZER, ns.FormatPlayerName(ev.author, ev.class, ev.level)), 0.85, 0.88, 0.94)
+        AddLevelLines(ev)
         if ev.note and ev.note ~= "" then
             GameTooltip:AddLine(ev.note, 0.92, 0.86, 0.68, true)
         end
@@ -709,8 +803,14 @@ function EventsUI:CreateRosterPlayerRow()
         Theme.HoverIn(selfRow.hl)
         selfRow.inv:SetAlpha(1)
         selfRow.msg:SetAlpha(1)
+        if selfRow.levelTip then
+            GameTooltip:SetOwner(selfRow, "ANCHOR_LEFT")
+            GameTooltip:AddLine(selfRow.levelTip, 1, 1, 1, true)
+            GameTooltip:Show()
+        end
     end, function(selfRow)
         Theme.HoverOut(selfRow.hl)
+        GameTooltip:Hide()
         selfRow.inv:SetAlpha(0.80)
         selfRow.msg:SetAlpha(0.80)
     end, { row.inv, row.msg })
@@ -736,11 +836,14 @@ function EventsUI:CommitCheckin(status)
         self.ui:Notify(L.NO_ROLE, "error")
         return
     end
-    if ns:SetMyRSVP(self.selectedEventId, status, roles) then
-        self.draftRoles = nil
-        Theme.Flash(self.statusBtns[status] and self.statusBtns[status].flash, 0.5)
-        self.ui:Notify(string.format(L.CHECKIN_SAVED, StatusText(status)), "success")
-    end
+    local eventId = self.selectedEventId
+    self:ConfirmLevel(eventId, status, function()
+        if ns:SetMyRSVP(eventId, status, roles) then
+            self.draftRoles = nil
+            Theme.Flash(self.statusBtns[status] and self.statusBtns[status].flash, 0.5)
+            self.ui:Notify(string.format(L.CHECKIN_SAVED, StatusText(status)), "success")
+        end
+    end)
 end
 
 function EventsUI:OnCheckinRoleToggled(clickedCb)
@@ -962,6 +1065,7 @@ function EventsUI:RenderOverviewList()
         local size = EventSize(ev)
         local present = size and Theme.Color("GOLD", #roster.yes .. "/" .. size) .. "   " or ""
         row.counts:SetText(present .. Theme.RoleCountsIcons(roster.roleCounts, 11))
+        row.level:SetText(EventLevelLine(ev, true) or "")
         y = y + 56
     end
 
@@ -987,6 +1091,11 @@ function EventsUI:RenderEventDetail(ev)
     self.detTitle:SetText(titleStr)
     self.detTitleFull = ns.GetEventTitle(ev)
     self.detWhen:SetText(Theme.LongDate(ev.startTs) .. ", " .. Theme.HM(ev.startTs) .. " - " .. Theme.HM(ev.endTs))
+    local levelLine = EventLevelLine(ev)
+    self.detLevel:SetText(levelLine or "")
+    self.detLevel:SetShown(levelLine ~= nil)
+    self.detLevelHover:SetShown(levelLine ~= nil)
+    self.detAuthor:SetPoint("TOPLEFT", levelLine and self.detLevel or self.detWhen, "BOTTOMLEFT", 0, -2)
     self.detAuthor:SetText(string.format(L.EVENT_ORGANIZER, ns.FormatPlayerName(ev.author, ev.class, ev.level)))
     if ev.note and ev.note ~= "" then
         self.detNote:SetText(ev.note)
@@ -999,7 +1108,7 @@ function EventsUI:RenderEventDetail(ev)
     end
 
     local isAuthor = (ev.author == ns.me)
-    self.detHeader:SetHeight(66 + (self.detNote:IsShown() and 30 or 0) + (isAuthor and 26 or 0))
+    self.detHeader:SetHeight(66 + (levelLine and 14 or 0) + (self.detNote:IsShown() and 30 or 0) + (isAuthor and 26 or 0))
     self:SetHeaderArt(instIds[1])
     self.detEditBtn:SetShown(isAuthor)
     self.detDelBtn:SetShown(isAuthor)
@@ -1061,7 +1170,13 @@ function EventsUI:RenderEventDetail(ev)
         end
         local icons = rv.roles > 0 and (ns.RoleIconsInline(rv.roles, 13) .. " ") or ""
         local flexTag = ns.CountBits(rv.roles) > 1 and (" " .. Theme.Color("CYAN", "[" .. L.FLEX_TAG .. "]")) or ""
-        row.name:SetText(dot .. icons .. ns.FormatPlayerName(rv.player, rv.class, rv.level) .. flexTag)
+        -- Out-of-range level: red "[12-]" below, yellow "[60+]" above (not for absent players)
+        local level = ns:GetPlayerLevel(rv.player, rv.level)
+        local fit = rv.status ~= "no" and ns.GetEventLevelFit(ev, level) or nil
+        local sign = FIT_SIGN[fit]
+        row.levelTip = sign and string.format(L[FIT_ROSTER[fit]], level, ns.GetEventLevelText(ev)) or nil
+        row.name:SetText(dot .. icons .. ns.FormatPlayerName(rv.player, rv.class, level,
+            sign and (level .. sign), sign and Theme.HEX[FIT_HEX[fit]]) .. flexTag)
         local grouped = (not isMe) and (inGroupSet[rv.player] == true)
         row.inGroupTag:SetShown(grouped)
         row.inv:SetShown((not isMe) and (not grouped))

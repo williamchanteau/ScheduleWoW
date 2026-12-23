@@ -3,7 +3,7 @@
 ## Notes: Share your availability and organize guild events (dungeons & raids) with sign-ups.
 ## Notes-frFR: Partage tes disponibilités et organise les événements de guilde (donjons & raids) avec inscriptions.
 ## Author: William
-## Version: 1.0.0
+## Version: 1.1.0
 ## SavedVariables: ScheduleWoWDB
 ## IconTexture: Interface\AddOns\ScheduleWoW\Media\Logo
 

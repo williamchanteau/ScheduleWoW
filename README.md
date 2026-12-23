@@ -5,7 +5,7 @@
 <p align="center">
   <b>Guild availability planner and event sign-ups for World of Warcraft: Forever.</b><br>
   <a href="https://www.curseforge.com/wow/addons/schedulewow"><img src="https://img.shields.io/badge/CurseForge-ScheduleWoW-F16436?logo=curseforge&logoColor=white" alt="CurseForge"></a>
-  <a href="../../releases/latest"><img src="https://img.shields.io/badge/version-1.0.0-2f6fb5" alt="Version 1.0.0"></a>
+  <a href="../../releases/latest"><img src="https://img.shields.io/badge/version-1.1.0-2f6fb5" alt="Version 1.1.0"></a>
 </p>
 
 Stop asking "who's on tonight?" in guild chat. Everyone paints the hours they can play on a shared week grid, so you see at a glance when a full group is around. Organizers post a dungeon, a raid or any custom event, guildmates sign up with their role, and the organizer invites everyone in one click.
@@ -29,6 +29,7 @@ Everything syncs between guildmates through the addon channel: **no website, no 
 ### ⚔️ Events
 - Create an event for **one or several dungeons or raids** (up to 4, decided on the spot), **any raid / any dungeon** (decide later), or a custom title. Several events can run at the same time.
 - Guildmates sign up as **Signed up / Maybe / Absent** with their role(s). Live role counts, a fill bar, and online / in-group badges on the roster.
+- **Level range** of the chosen dungeons on every event, with a clear sign of whether your level fits. Signing up below it asks for a confirmation, and the roster marks players outside the range.
 - **Invite all signed up** in one click: offline players are skipped, a 5-player dungeon is never turned into a raid, raids are converted automatically when needed.
 - **Announce in /g** in one click, or **copy for Discord** with timestamps that show in each reader's own timezone.
 - **Reminders and alerts**, only visible to you: a message and a sound 15 minutes before an event you signed up for, a message when the organizer moves or cancels it, and one line at login with the events ahead and those waiting for your answer (`/sw recap` hides that line). Each has its checkbox in Settings.

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.0
+
+- **Level range on events:** the event detail, the week list and the tooltips show the level range of the chosen dungeons or raids, and whether your level fits: green (fits), red (too low) or yellow (above). With several dungeons, one that fits is enough; hover the line to see the range of each.
+- **Signing up below the range asks for a confirmation.** You can still sign up, for example if you will have leveled up by then.
+- **Roster:** the level of players outside the range is marked, `[12-]` below and `[60+]` above. It follows the guild roster, so it updates when they level up.
+- **Announce /g** and the **Discord** copy include the level range.
+
 ## 1.0.0
 
 - **Reminders and alerts for your events**, only visible to you:

@@ -147,6 +147,26 @@ function Instances:GetLevelText(inst)
     return string.format("%d-%d", inst.minLevel, inst.maxLevel)
 end
 
+-- Level ranges covered by several instances, sorted, with overlapping or adjacent ones merged:
+-- a level is inside one of them exactly when it fits at least one instance.
+function Instances:GetLevelRanges(ids)
+    local all, merged = {}, {}
+    for _, id in ipairs(ids or {}) do
+        local inst = BY_ID[id]
+        if inst then all[#all + 1] = { minLevel = inst.minLevel, maxLevel = inst.maxLevel } end
+    end
+    table.sort(all, function(a, b) return a.minLevel < b.minLevel end)
+    for _, r in ipairs(all) do
+        local last = merged[#merged]
+        if last and r.minLevel <= last.maxLevel + 1 then
+            last.maxLevel = math.max(last.maxLevel, r.maxLevel)
+        else
+            merged[#merged + 1] = r
+        end
+    end
+    return merged
+end
+
 -- Returns a newly sorted list of instances for the given type ("dungeon" or "raid").
 -- Dungeons: sorted by minLevel, maxLevel, Forever first, then localized name.
 -- Raids: launch raids (upcoming=false) first sorted by size, then upcoming raids in definition order.

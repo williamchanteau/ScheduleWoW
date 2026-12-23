@@ -101,6 +101,7 @@ local Bus = {
     guildMembers = {},
     guildRanks = {}, -- name -> rank index (0 = Guild Master), default 3
     guildOnline = {}, -- name -> false when explicitly offline (default true)
+    guildLevels = {}, -- name -> level shown by the guild roster (default 60)
 }
 
 function Bus:Reset()
@@ -112,6 +113,7 @@ function Bus:Reset()
     self.guildMembers = {}
     self.guildRanks = {}
     self.guildOnline = {}
+    self.guildLevels = {}
 end
 
 function Bus:Advance(sec)
@@ -295,7 +297,7 @@ local function CreateClient(cfg)
         local idx = Bus.guildRanks[name] or 3
         local isOnline = (Bus.guildOnline[name] ~= false)
         -- Forever roster entries carry the realm suffix like addon message senders.
-        return name .. "-ForeverRealm", RANK_NAMES[idx + 1], idx, 60, "", "", "", "", isOnline, 0, "WARRIOR",
+        return name .. "-ForeverRealm", RANK_NAMES[idx + 1], idx, Bus.guildLevels[name] or 60, "", "", "", "", isOnline, 0, "WARRIOR",
             0, 0, false, false, 0, "Player-1-" .. name
     end
     env.GuildControlGetNumRanks = function() return #RANK_NAMES end
@@ -2421,7 +2423,7 @@ RunTest("22. v0.6 (Events tab first, dungeon art behind the event detail)", func
     local mid = (cc[3] + cc[4]) / 2
     assert(mid < naxxArt.t + (naxxArt.b - naxxArt.t) * 0.5, "band moved up toward the focus")
     assert(cc[3] >= naxxArt.t - 1e-9 and cc[4] <= naxxArt.b + 1e-9 and cc[1] >= naxxArt.l and cc[2] <= naxxArt.r, "band inside the region")
-    for _, h in ipairs({ 66, 92, 96, 122 }) do -- every header height
+    for _, h in ipairs({ 66, 80, 92, 96, 106, 110, 122, 136 }) do -- every header height
         hdr:SetHeight(h); EventsUI:LayoutHeaderArt()
         cc = art._coords
         shown = (cc[2] - cc[1]) * 512 / ((cc[4] - cc[3]) * 512)
@@ -3458,6 +3460,145 @@ RunTest("33. v1.0 /sw relay none: guildmates stop sending what would be refused"
     n.ns.Comm:Hello(true)
     Bus:FlushAll(2000)
     assert(CountActive(n.ns:Slots()) == 10, "relays work again")
+end)
+
+---------------------------------------------------------------------------
+-- TEST 34: level range of the event's dungeons, and whether a player fits it
+---------------------------------------------------------------------------
+RunTest("34. Event level range: fit, sign-up confirmation, roster marks, /g and Discord", function()
+    Bus:Reset()
+    local a = CreateClient({ name = "Alice Aube", class = "PALADIN", level = 17, locale = "enUS" })
+    local b = CreateClient({ name = "Bruno Brume", class = "DRUID", level = 12, locale = "enUS" })
+    Bus.guildMembers = { "Alice Aube", "Bruno Brume" }
+    Bus.guildLevels = { ["Alice Aube"] = 17, ["Bruno Brume"] = 12 }
+    for _, cl in ipairs({ a, b }) do cl:FireEvent("GUILD_ROSTER_UPDATE") end
+    Bus:FlushAll()
+    local ns, now = a.ns, Bus.nowServer
+    local function Event(insts, title)
+        local ev = ns:AddEvent({ instances = insts, title = title or "", startTs = now + 7200, endTs = now + 14400 })
+        assert(ev, "event created")
+        return ev
+    end
+
+    -- a. Ranges: single, overlapping (merged), apart (kept separate), raid, none
+    local dm = Event({ "dm" })
+    local gap = Event({ "scholo", "rfc" })
+    local generic = Event({}, ns.GENERIC_EVENT_TITLES.dungeon)
+    assert(ns.GetEventLevelText(dm) == "15-22", "single dungeon")
+    assert(ns.GetEventLevelText(Event({ "dm", "rfc" })) == "13-22", "overlapping ranges merged")
+    assert(ns.GetEventLevelText(gap) == "13-18 / 58-60", "separate ranges kept apart, lowest first")
+    assert(ns.GetEventLevelText(Event({ "mc" })) == "60", "raid")
+    assert(ns.GetEventLevelText(generic) == nil and ns.GetEventLevelFit(generic, 5) == nil, "no range: no verdict")
+    assert(ns.GetEventLevelText(Event({}, "Meeting")) == nil, "custom event")
+    assert(ns.Instances:Get("dm").maxLevel == 22 and ns.Instances:Get("rfc").maxLevel == 18, "instance data untouched")
+
+    -- b. Fit at the bounds
+    for level, want in pairs({ [14] = "low", [15] = "ok", [22] = "ok", [23] = "high", [60] = "high" }) do
+        assert(ns.GetEventLevelFit(dm, level) == want, "level " .. level .. " must be " .. want)
+    end
+    assert(ns.GetEventLevelFit(dm, 0) == nil, "unknown level: no verdict")
+    assert(ns.GetEventLevelFit(gap, 12) == "low" and ns.GetEventLevelFit(gap, 40) == "high"
+        and ns.GetEventLevelFit(gap, 59) == "ok", "several dungeons: one that fits is enough")
+
+    -- c. /g and Discord carry the range; events without one are unchanged
+    assert(ns.FormatGuildAnnouncement(dm):find("The Deadmines (lvl 15-22) - ", 1, true), "range in /g")
+    assert(ns.FormatDiscordExport(dm):find("**The Deadmines (lvl 15-22)** (0/5)", 1, true), "range in Discord")
+    assert(not ns.FormatGuildAnnouncement(generic):find("lvl", 1, true), "no range, no tag")
+    local longest = Event({ "sm", "rfd", "bfd", "lbrs" })
+    assert(#ns.FormatGuildAnnouncement(longest) <= 245, "announcement fits the chat byte cap")
+
+    -- d. Bruno (12) is asked to confirm; refusing sends nothing, Alice (17) is never asked
+    Bus:FlushAll()
+    local nb = b.ns
+    local popups = {}
+    for _, cl in ipairs({ a, b }) do
+        InstallUIMock(cl)
+        cl.env.StaticPopupDialogs = {}
+        cl.env.StaticPopup_Show = function(_, text, _, data)
+            popups[#popups + 1] = { text = text, data = data }
+            return {}
+        end
+        cl.ns.UI:Toggle()
+        cl.ns.UI:SelectTab(2)
+        cl.ns.EventsUI:SelectEvent(dm.id)
+    end
+    local EA, EB = ns.EventsUI, nb.EventsUI
+    local function Mine(id) return nb:GetEventRoster(id).myRsvp end
+    EB:CommitCheckin("yes")
+    assert(#popups == 1 and popups[1].text:find("level 15, you are level 12", 1, true), "asked before signing up")
+    assert(not Mine(dm.id), "nothing recorded until confirmed")
+    EB:SelectEvent(gap.id) -- the answer applies to the event that was asked about
+    popups[1].data.fn()
+    assert(Mine(dm.id).status == "yes" and not Mine(gap.id), "confirmed: signed up for the right event")
+    EB:SelectEvent(dm.id)
+    EB:CommitCheckin("maybe")
+    assert(#popups == 1 and Mine(dm.id).status == "maybe", "not asked again while signed up")
+    EB:CommitCheckin("no")
+    assert(#popups == 1 and Mine(dm.id).status == "no", "never asked to answer Absent")
+    EB:QuickCheckin(dm.id, "yes")
+    assert(#popups == 2 and Mine(dm.id).status == "no", "right-click sign-up asks too")
+    popups[2].data.fn()
+    EA:CommitCheckin("yes")
+    assert(#popups == 2 and ns:GetEventRoster(dm.id).myRsvp.status == "yes", "in range: signed up directly")
+    a.level = 60
+    EA:CommitCheckin("no")
+    EA:CommitCheckin("yes")
+    assert(#popups == 2, "above the range: a warning, no confirmation")
+    a.level = 17
+
+    -- e. Detail, week list and tooltip tell each player where they stand
+    Bus:FlushAll()
+    for _, cl in ipairs({ a, b }) do cl.ns.UI:Refresh() end
+    assert(EA.detLevel:GetText():find("Lvl 15-22 - your level fits (17)", 1, true), "in range, got " .. EA.detLevel:GetText())
+    assert(EB.detLevel:GetText():find("Lvl 15-22 - your level is too low (12)", 1, true), "too low")
+    a.level = 60
+    ns.UI:Refresh()
+    assert(EA.detLevel:GetText():find("you are above it (60)", 1, true), "above")
+    a.level = 17
+    local withLevel = EA.detHeader:GetHeight()
+    EA:SelectEvent(generic.id)
+    assert(not EA.detLevel:IsShown() and EA.detHeader:GetHeight() == withLevel - 14, "no line without a range")
+
+    EB:SelectEvent(nil)
+    local rows = {}
+    for i = 1, EB.ovRowPool.used do
+        local row = EB.ovRowPool.items[i]
+        rows[row.ev.id] = row
+    end
+    assert(rows[dm.id].level:GetText():find("Lvl 15-22 - too low", 1, true), "week list")
+    assert(rows[generic.id].level:GetText() == "", "recycled rows do not keep an old range")
+    local lines = {}
+    b.env.GameTooltip.AddLine = function(_, text) lines[#lines + 1] = text end
+    rows[gap.id]._scripts.OnEnter(rows[gap.id])
+    local tip = table.concat(lines, "\n")
+    assert(tip:find("Lvl 13-18 / 58-60 - your level is too low (12)", 1, true), "tooltip: event range")
+    assert(tip:find("Scholomance: |cffff898958-60 - too low", 1, true), "tooltip: each dungeon, got " .. tip)
+
+    -- f. Roster: out-of-range levels are marked, and follow the guild roster once the player levels up
+    local function RosterRow(who)
+        EA:SelectEvent(dm.id)
+        ns.UI:Refresh()
+        for i = 1, EA.rosterRowPool.used do
+            local row = EA.rosterRowPool.items[i]
+            if row.who == who then return row end
+        end
+    end
+    local row = RosterRow("Bruno Brume")
+    assert(row.name:GetText():find("|cffff8989[12-]|r", 1, true), "too low is marked, got " .. row.name:GetText())
+    assert(row.levelTip:find("Level 12: too low", 1, true), "mark explained on hover")
+    assert(RosterRow("Alice Aube").name:GetText():find("|cffc7b88a[17]|r", 1, true), "in range: usual color")
+    Bus.guildLevels["Bruno Brume"] = 15
+    a:FireEvent("GUILD_ROSTER_UPDATE")
+    row = RosterRow("Bruno Brume")
+    assert(row.name:GetText():find("|cffc7b88a[15]|r", 1, true) and not row.levelTip, "levelled up since signing up: no mark")
+    Bus.guildLevels["Bruno Brume"] = 40
+    a:FireEvent("GUILD_ROSTER_UPDATE")
+    assert(RosterRow("Bruno Brume").name:GetText():find("|cffffcf55[40+]|r", 1, true), "above is marked")
+    b.level = 40
+    nb:SetMyRSVP(dm.id, "no", 4)
+    Bus:FlushAll()
+    EA.foldNo = false
+    assert(RosterRow("Bruno Brume").name:GetText():find("|cffc7b88a[40]|r", 1, true), "absent players are not marked")
 end)
 
 ---------------------------------------------------------------------------

@@ -137,15 +137,21 @@ local function BuildStore()
     AddSlot(mine, Theme.AddDays(today, 2), 19 * 60 + 30, 22 * 60 + 30, DUNG, { "bmh" }, "Discord OK")
     AddSlot(mine, Theme.AddDays(today, 5), 14 * 60, 18 * 60, EXP + DUNG, {}, "")
 
-    local function AddEvent(author, day, startMin, endMin, instanceId, title, note, extraInstances)
+    local function AddEvent(author, day, startMin, endMin, instanceId, title, note, extraInstances, opts)
         local r = NextRev()
         local id = author.name .. "@" .. r
+        opts = opts or {}
+        local approval = opts.approval and true or false
         store.events[id] = {
             id = id, author = author.name, class = author.class, level = author.level,
             instanceId = instanceId or "", title = instanceId and "" or title,
             extraInstances = ns.NormalizeExtraInstances(instanceId, extraInstances),
             startTs = ns.WallClock(day, startMin), endTs = ns.WallClock(day, endMin),
-            note = note or "", rev = r, deleted = false, updatedAt = r,
+            note = note or "",
+            approval = approval,
+            wantedClasses = ns.NormalizeWantedClasses(opts.wantedClasses),
+            accepted = approval and ns.NormalizeAccepted(opts.accepted) or {},
+            rev = r, deleted = false, updatedAt = r,
         }
         return id
     end
@@ -178,10 +184,16 @@ local function BuildStore()
     RSVP(raid, P.Liora, "no")
     RSVP(raid, mine, "yes", ns.PrimaryRoleBit(mine.roles) ~= 0 and ns.PrimaryRoleBit(mine.roles) or DPS)
 
-    -- In two days: a dungeon I organize.
-    local dung = AddEvent(mine, Theme.AddDays(today, 2), 21 * 60, 23 * 60, "bmh", nil, text.dungNote)
+    -- In two days: a dungeon I organize with organizer validation & wanted classes.
+    local dung = AddEvent(mine, Theme.AddDays(today, 2), 21 * 60, 23 * 60, "bmh", nil, text.dungNote, nil, {
+        approval = true,
+        wantedClasses = ns.CLASS_BIT.MAGE + ns.CLASS_BIT.PRIEST,
+        accepted = { me, P.Jorund.name, P.Liora.name },
+    })
+    RSVP(dung, mine, "yes", ns.PrimaryRoleBit(mine.roles) ~= 0 and ns.PrimaryRoleBit(mine.roles) or DPS)
     RSVP(dung, P.Jorund, "yes", TANK)
     RSVP(dung, P.Liora, "yes", HEAL)
+    RSVP(dung, P.Caelum, "yes", DPS)
     RSVP(dung, P.Fennick, "yes", DPS)
     RSVP(dung, P.Kaela, "maybe", DPS)
 

@@ -130,6 +130,16 @@ local function Unesc(s)
     return (s:gsub("%%5E", "^"):gsub("%%7E", "~"):gsub("%%25", "%%"))
 end
 
+local function EscListItem(s)
+    if not s or s == "" then return "" end
+    return (Esc(s):gsub(",", "%%2C"))
+end
+
+local function UnescListItem(s)
+    if not s or s == "" then return "" end
+    return Unesc((s:gsub("%%2C", ",")))
+end
+
 -- Compact 2-character class codes (passthrough for unknown tokens)
 local CLASS_TO_CODE = {
     WARRIOR = "WA", PALADIN = "PA", HUNTER = "HU", ROGUE = "RO",
@@ -244,7 +254,7 @@ local function EncodeEvent(ev)
     if not eid then return nil end
     local dur = math.max(1, (ev.endTs or 0) - (ev.startTs or 0))
     local updDelta = math.max(0, (ev.updatedAt or ev.rev) - ev.rev)
-    return table.concat({
+    local fields = {
         ev.author,
         ToB36(eid),
         ToB36(ev.rev),
@@ -259,7 +269,22 @@ local function EncodeEvent(ev)
         ToB36(updDelta),
         -- v0.5: extra instances. Older versions only read 12 fields and keep the first instance.
         table.concat(ev.extraInstances or {}, ","),
-    }, "^")
+    }
+    -- v1.2: approval mode, wanted classes bitmask, and confirmed player names.
+    -- Omitted when all default/empty so open events stay 13 fields (0 extra bytes).
+    local approval = ev.approval and true or false
+    local wanted = ns.NormalizeWantedClasses and ns.NormalizeWantedClasses(ev.wantedClasses) or 0
+    local accepted = (approval and type(ev.accepted) == "table") and ev.accepted or {}
+    if approval or wanted > 0 or #accepted > 0 then
+        local encAccepted = {}
+        for i, name in ipairs(accepted) do
+            encAccepted[i] = EscListItem(name)
+        end
+        fields[14] = approval and "1" or "0"
+        fields[15] = ToB36(wanted)
+        fields[16] = table.concat(encAccepted, ",")
+    end
+    return table.concat(fields, "^")
 end
 
 local function DecodeEvent(str)
@@ -287,6 +312,30 @@ local function DecodeEvent(str)
             if #extraInstances >= 8 then break end -- ApplyEvent validates and caps further
         end
     end
+    local approval = false
+    if f[14] ~= nil and f[14] ~= "" then
+        if f[14] == "1" then
+            approval = true
+        elseif f[14] ~= "0" then
+            return nil
+        end
+    end
+    local wantedClasses = 0
+    if f[15] ~= nil and f[15] ~= "" then
+        local w = FromB36(f[15])
+        if not w or w > ns.ALL_WANTED_CLASSES then return nil end
+        wantedClasses = w
+    end
+    local accepted = {}
+    if f[16] ~= nil and f[16] ~= "" then
+        local items = SplitFields(f[16], ",")
+        if #items > ns.MAX_EVENT_ACCEPTED then return nil end
+        for _, raw in ipairs(items) do
+            local name = UnescListItem(raw)
+            if not ns.ValidOwnerName(name) then return nil end
+            accepted[#accepted + 1] = name
+        end
+    end
     return {
         id = author .. "@" .. eid,
         author = author,
@@ -298,6 +347,9 @@ local function DecodeEvent(str)
         startTs = startTs,
         endTs = startTs + dur,
         note = note,
+        approval = approval,
+        wantedClasses = wantedClasses,
+        accepted = accepted,
         rev = rev,
         deleted = deleted,
         updatedAt = rev + updDelta,

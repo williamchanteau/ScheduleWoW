@@ -18,10 +18,12 @@ local SIDE_W = Theme.SIDE_W
 -- Status Visual Helpers
 ---------------------------------------------------------------------------
 local STATUS = {
-    yes   = { bg = C.STATUS_YES_BG,   bd = C.STATUS_YES_BD,   hex = "YES",   label = "STATUS_YES" },
-    maybe = { bg = C.STATUS_MAYBE_BG, bd = C.STATUS_MAYBE_BD, hex = "MAYBE", label = "STATUS_MAYBE" },
-    no    = { bg = C.STATUS_NO_BG,    bd = C.STATUS_NO_BD,    hex = "NO",    label = "STATUS_NO" },
-    none  = { bg = C.STATUS_NONE_BG,  bd = C.STATUS_NONE_BD,  hex = "NONE",  label = "STATUS_NONE" },
+    yes       = { bg = C.STATUS_YES_BG,     bd = C.STATUS_YES_BD,     hex = "YES",   label = "STATUS_YES" },
+    confirmed = { bg = C.STATUS_YES_BG,     bd = C.STATUS_YES_BD,     hex = "YES",   label = "STATUS_CONFIRMED" },
+    pending   = { bg = C.STATUS_PENDING_BG, bd = C.STATUS_PENDING_BD, hex = "CYAN",  label = "STATUS_PENDING" },
+    maybe     = { bg = C.STATUS_MAYBE_BG,   bd = C.STATUS_MAYBE_BD,   hex = "MAYBE", label = "STATUS_MAYBE" },
+    no        = { bg = C.STATUS_NO_BG,      bd = C.STATUS_NO_BD,      hex = "NO",    label = "STATUS_NO" },
+    none      = { bg = C.STATUS_NONE_BG,    bd = C.STATUS_NONE_BD,    hex = "NONE",  label = "STATUS_NONE" },
 }
 
 local function StatusOf(status)
@@ -33,6 +35,16 @@ local function StatusText(status, iconSize)
     local s = StatusOf(status)
     local icon = Theme.StatusIcon(status, iconSize or 12)
     return (icon ~= "" and (icon .. " ") or "") .. Theme.Color(s.hex, L[s.label])
+end
+
+-- Display status for my own sign-up on an event (splits "yes" into confirmed / pending on approval events).
+local function MyVisualStatus(ev, roster)
+    local my = roster and roster.myRsvp
+    if not my then return "none" end
+    if my.status == "yes" and ev and ev.approval then
+        return roster.myConfirmed and "confirmed" or "pending"
+    end
+    return my.status
 end
 
 -- Group size of the event (largest of its instances), nil for a custom event.
@@ -50,6 +62,37 @@ local FIT_ROSTER = { low = "LEVEL_ROSTER_LOW", high = "LEVEL_ROSTER_HIGH" }
 local function MyLevel()
     local _, level = ns.GetPlayerMeta()
     return level
+end
+
+local function MyClass()
+    local classToken = ns.GetPlayerMeta()
+    return classToken
+end
+
+local function EventWantedLine(ev)
+    local text = ev and ns.FormatWantedClasses(ev.wantedClasses, true) or nil
+    if not text then return nil end
+    return Theme.Color("MUTED", string.format(L.WANTED_CLASSES_FMT, text))
+end
+
+local function AddWantedClassLines(ev)
+    local line = EventWantedLine(ev)
+    if not line then return end
+    GameTooltip:AddLine(line, 1, 1, 1, true)
+    local myClass = MyClass()
+    local fit = ns.GetEventClassFit(ev, myClass)
+    if fit == "ok" then
+        GameTooltip:AddLine("  " .. Theme.Color("YES", L.CLASS_FIT_OK), 1, 1, 1)
+    elseif fit == "other" then
+        GameTooltip:AddLine("  " .. Theme.Color("MAYBE", string.format(L.CLASS_FIT_OTHER, ns.GetClassLabel(myClass))), 1, 1, 1)
+    end
+end
+
+local function RosterCountsLine(ev, roster)
+    if ev and ev.approval then
+        return string.format(L.ROSTER_COUNTS_APPROVAL, #roster.confirmed, #roster.pending, #roster.maybe)
+    end
+    return string.format(L.ROSTER_COUNTS, #roster.yes, #roster.maybe, #roster.no)
 end
 
 -- "Lvl 15-22 - your level fits (17)" (short: "Lvl 15-22 - too low"), colored by my own level;
@@ -104,6 +147,7 @@ end
 function EventsUI:Create(mainUI, leftInset, rightInset)
     self.ui = mainUI
     self.selectedEventId = nil
+    self.foldPending = false
     self.foldMaybe = false
     self.foldNo = true
     self._rosters = {}
@@ -227,7 +271,7 @@ function EventsUI:CreateEventCard()
         local ev = selfCard.ev
         if not ev or EventsUI.ui:IsDragging() then return end
         local roster = EventsUI:Roster(ev.id)
-        local myStatus = roster.myRsvp and roster.myRsvp.status or "none"
+        local myStatus = MyVisualStatus(ev, roster)
         local size = EventSize(ev)
 
         GameTooltip:SetOwner(selfCard, "ANCHOR_RIGHT")
@@ -237,11 +281,15 @@ function EventsUI:CreateEventCard()
         GameTooltip:AddLine(Theme.LongDate(ev.startTs) .. ", " .. Theme.HM(ev.startTs) .. " - " .. Theme.HM(ev.endTs), 1, 1, 1)
         GameTooltip:AddLine(string.format(L.EVENT_ORGANIZER, ns.FormatPlayerName(ev.author, ev.class, ev.level)), 0.85, 0.88, 0.94)
         AddLevelLines(ev)
+        AddWantedClassLines(ev)
+        if ev.approval then
+            GameTooltip:AddLine(Theme.Icon(Theme.ICON.CLOCK, 11) .. " " .. Theme.Color("CYAN", L.APPROVAL_HEADER), 1, 1, 1)
+        end
         if ev.note and ev.note ~= "" then
             GameTooltip:AddLine(ev.note, 0.92, 0.86, 0.68, true)
         end
         GameTooltip:AddLine(" ")
-        GameTooltip:AddLine(string.format(L.ROSTER_COUNTS, #roster.yes, #roster.maybe, #roster.no), 0.9, 0.95, 1)
+        GameTooltip:AddLine(RosterCountsLine(ev, roster), 0.9, 0.95, 1)
         GameTooltip:AddLine(Theme.RoleCountsIcons(roster.roleCounts, 12), 1, 0.82, 0)
         GameTooltip:AddLine(string.format(L.MY_CHECKIN_FMT, StatusText(myStatus)), 1, 1, 1)
         GameTooltip:AddLine(L.TOOLTIP_EVENT, 0.6, 0.65, 0.72, true)
@@ -262,25 +310,45 @@ function EventsUI:QuickCheckin(eventId, status)
     local roles = (my and my.roles and my.roles > 0) and my.roles or (ns.db.lastRoles or ns.ROLE_DPS)
     self:ConfirmLevel(eventId, status, function()
         if ns:SetMyRSVP(eventId, status, roles) then
-            self.ui:Notify(string.format(L.CHECKIN_SAVED, StatusText(status)), "success")
+            local ev = ns:Events() and ns:Events()[eventId]
+            local vis = MyVisualStatus(ev, ns:GetEventRoster(eventId))
+            self.ui:Notify(string.format(L.CHECKIN_SAVED, StatusText(vis)), "success")
         end
     end)
 end
 
--- Runs `commit`, after a confirmation when I am signing up below the event's level. Not asked
--- again while I am signed up (switching between "yes" and "maybe").
+-- Runs `commit`, after a confirmation when I am signing up below the event's level and/or with a
+-- class outside its wanted classes. Not asked again while I am signed up (switching yes / maybe).
 function EventsUI:ConfirmLevel(eventId, status, commit)
     local events = ns:Events()
     local ev = events and events[eventId]
     local my = ns:GetEventRoster(eventId).myRsvp
     local signedUp = my and (my.status == "yes" or my.status == "maybe")
-    local level = MyLevel()
-    local fit, need = ns.GetEventLevelFit(ev, level)
-    if status == "no" or signedUp or fit ~= "low" then
+    if status == "no" or signedUp then
         commit()
         return
     end
-    Theme.Confirm(string.format(L.LEVEL_CONFIRM, ns.GetEventTitle(ev), need, level), commit)
+    local level = MyLevel()
+    local fit, need = ns.GetEventLevelFit(ev, level)
+    local lowLevel = (fit == "low")
+    local myClass = MyClass()
+    local wrongClass = (ns.GetEventClassFit(ev, myClass) == "other")
+    if not lowLevel and not wrongClass then
+        commit()
+        return
+    end
+    local title = ns.GetEventTitle(ev)
+    local msg
+    if lowLevel and wrongClass then
+        msg = string.format(L.LEVEL_AND_CLASS_CONFIRM, title, need, level,
+            ns.FormatWantedClasses(ev.wantedClasses, false) or "", ns.GetClassLabel(myClass))
+    elseif lowLevel then
+        msg = string.format(L.LEVEL_CONFIRM, title, need, level)
+    else
+        msg = string.format(L.CLASS_CONFIRM, title,
+            ns.FormatWantedClasses(ev.wantedClasses, false) or "", ns.GetClassLabel(myClass))
+    end
+    Theme.Confirm(msg, commit)
 end
 
 function EventsUI:OpenQuickMenu(card)
@@ -469,6 +537,40 @@ function EventsUI:CreateSidePanel(parent)
     end)
     levelHover:SetScript("OnLeave", function() GameTooltip:Hide() end)
     self.detLevelHover = levelHover
+
+    -- Wanted classes line (hidden when any class is welcome)
+    self.detClasses = Theme.Font(hdr, "GameFontHighlightSmall")
+    self.detClasses:SetPoint("TOPLEFT", self.detWhen, "BOTTOMLEFT", 0, -2)
+    self.detClasses:SetWidth(SIDE_W - 36)
+    self.detClasses:SetJustifyH("LEFT")
+    self.detClasses:SetWordWrap(false)
+    ApplyShadow(self.detClasses)
+    self.detClasses:Hide()
+
+    local classesHover = CreateFrame("Frame", nil, hdr)
+    classesHover:SetAllPoints(self.detClasses)
+    classesHover:EnableMouse(true)
+    classesHover:SetScript("OnEnter", function(selfH)
+        local events = ns:Events()
+        local ev = events and events[EventsUI.selectedEventId]
+        if not ev or (ev.wantedClasses or 0) == 0 then return end
+        GameTooltip:SetOwner(selfH, "ANCHOR_NONE")
+        GameTooltip:SetPoint("TOPLEFT", selfH, "BOTTOMLEFT", -4, -2)
+        AddWantedClassLines(ev)
+        GameTooltip:Show()
+    end)
+    classesHover:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    classesHover:Hide()
+    self.detClassesHover = classesHover
+
+    -- Organizer-validated roster badge (hidden on open events)
+    self.detApproval = Theme.Font(hdr, "GameFontHighlightSmall", C.CYAN)
+    self.detApproval:SetPoint("TOPLEFT", self.detWhen, "BOTTOMLEFT", 0, -2)
+    self.detApproval:SetWidth(SIDE_W - 36)
+    self.detApproval:SetJustifyH("LEFT")
+    self.detApproval:SetWordWrap(false)
+    ApplyShadow(self.detApproval)
+    self.detApproval:Hide()
 
     self.detAuthor = Theme.Font(hdr, "GameFontHighlightSmall", { 0.84, 0.86, 0.90 })
     self.detAuthor:SetPoint("TOPLEFT", self.detWhen, "BOTTOMLEFT", 0, -2)
@@ -675,7 +777,7 @@ function EventsUI:CreateOverviewRow()
         local di = EventsUI.ui:DayIndexOf(ev.startTs)
         if di then EventsUI.grid:ShowGhost(di, EventsUI.ui.days[di], ev.startTs, ev.endTs, false) end
         local roster = EventsUI:Roster(ev.id)
-        local myStatus = roster.myRsvp and roster.myRsvp.status or "none"
+        local myStatus = MyVisualStatus(ev, roster)
         local size = EventSize(ev)
         GameTooltip:SetOwner(selfRow, "ANCHOR_LEFT")
         local titleLine = ns.GetEventTitle(ev)
@@ -684,10 +786,14 @@ function EventsUI:CreateOverviewRow()
         GameTooltip:AddLine(Theme.LongDate(ev.startTs) .. ", " .. Theme.HM(ev.startTs) .. " - " .. Theme.HM(ev.endTs), 1, 1, 1)
         GameTooltip:AddLine(string.format(L.EVENT_ORGANIZER, ns.FormatPlayerName(ev.author, ev.class, ev.level)), 0.85, 0.88, 0.94)
         AddLevelLines(ev)
+        AddWantedClassLines(ev)
+        if ev.approval then
+            GameTooltip:AddLine(Theme.Icon(Theme.ICON.CLOCK, 11) .. " " .. Theme.Color("CYAN", L.APPROVAL_HEADER), 1, 1, 1)
+        end
         if ev.note and ev.note ~= "" then
             GameTooltip:AddLine(ev.note, 0.92, 0.86, 0.68, true)
         end
-        GameTooltip:AddLine(string.format(L.ROSTER_COUNTS, #roster.yes, #roster.maybe, #roster.no), 0.9, 0.95, 1)
+        GameTooltip:AddLine(RosterCountsLine(ev, roster), 0.9, 0.95, 1)
         GameTooltip:AddLine(string.format(L.MY_CHECKIN_FMT, StatusText(myStatus)), 1, 1, 1)
         GameTooltip:Show()
     end)
@@ -799,11 +905,46 @@ function EventsUI:CreateRosterPlayerRow()
     row.msg:SetScript("OnClick", function() ns.WhisperPlayer(row.who) end)
     row.msg:SetAlpha(0.80)
 
+    -- Organizer-only controls on approval events: Confirm (on pending rows) / Unconfirm (on confirmed rows)
+    row.acceptBtn = Theme.Chip(row, Theme.Icon(Theme.ICON.YES, 11) .. " " .. L.ROSTER_CONFIRM_BTN, 60, 20, function()
+        if EventsUI.selectedEventId and row.who and ns:SetEventAccepted(EventsUI.selectedEventId, row.who, true) then
+            EventsUI.ui:Notify(string.format(L.PLAYER_CONFIRMED_MSG, row.who), "success")
+        end
+    end)
+    Theme.SetChipActive(row.acceptBtn, true, C.STATUS_YES_BD, C.STATUS_YES_BG)
+    row.acceptBtn:SetPoint("RIGHT", -44, 0)
+    row.acceptBtn.tooltip = L.ROSTER_CONFIRM_TIP
+    row.acceptBtn:Hide()
+
+    row.unconfirmBtn = Theme.SmallButton(row, "x", 20, 20)
+    row.unconfirmBtn:SetPoint("RIGHT", -106, 0)
+    row.unconfirmBtn:SetScript("OnClick", function()
+        if EventsUI.selectedEventId and row.who and ns:SetEventAccepted(EventsUI.selectedEventId, row.who, false) then
+            EventsUI.ui:Notify(string.format(L.PLAYER_UNCONFIRMED_MSG, row.who), "info")
+        end
+    end)
+    row.unconfirmBtn:SetScript("OnEnter", function(selfB)
+        Theme.HoverIn(row.hl)
+        selfB:SetAlpha(1)
+        GameTooltip:SetOwner(selfB, "ANCHOR_LEFT")
+        GameTooltip:AddLine(L.ROSTER_UNCONFIRM_TIP, 1, 1, 1, true)
+        GameTooltip:Show()
+    end)
+    row.unconfirmBtn:SetScript("OnLeave", function(selfB)
+        GameTooltip:Hide()
+        selfB:SetAlpha(0.80)
+    end)
+    row.unconfirmBtn:SetAlpha(0.80)
+    row.unconfirmBtn:Hide()
+
     Theme.HoverGroup(row, function(selfRow)
         Theme.HoverIn(selfRow.hl)
         selfRow.inv:SetAlpha(1)
         selfRow.msg:SetAlpha(1)
-        if selfRow.levelTip then
+        selfRow.unconfirmBtn:SetAlpha(1)
+        local onAction = (selfRow.acceptBtn:IsShown() and selfRow.acceptBtn:IsMouseOver())
+            or (selfRow.unconfirmBtn:IsShown() and selfRow.unconfirmBtn:IsMouseOver())
+        if selfRow.levelTip and not onAction then
             GameTooltip:SetOwner(selfRow, "ANCHOR_LEFT")
             GameTooltip:AddLine(selfRow.levelTip, 1, 1, 1, true)
             GameTooltip:Show()
@@ -813,7 +954,8 @@ function EventsUI:CreateRosterPlayerRow()
         GameTooltip:Hide()
         selfRow.inv:SetAlpha(0.80)
         selfRow.msg:SetAlpha(0.80)
-    end, { row.inv, row.msg })
+        selfRow.unconfirmBtn:SetAlpha(0.80)
+    end, { row.inv, row.msg, row.acceptBtn, row.unconfirmBtn })
     return row
 end
 
@@ -840,8 +982,10 @@ function EventsUI:CommitCheckin(status)
     self:ConfirmLevel(eventId, status, function()
         if ns:SetMyRSVP(eventId, status, roles) then
             self.draftRoles = nil
+            local ev = ns:Events() and ns:Events()[eventId]
+            local vis = MyVisualStatus(ev, ns:GetEventRoster(eventId))
             Theme.Flash(self.statusBtns[status] and self.statusBtns[status].flash, 0.5)
-            self.ui:Notify(string.format(L.CHECKIN_SAVED, StatusText(status)), "success")
+            self.ui:Notify(string.format(L.CHECKIN_SAVED, StatusText(vis)), "success")
         end
     end)
 end
@@ -887,7 +1031,10 @@ local function EventSignature(ev, roster)
     for _, list in ipairs({ roster.yes, roster.maybe, roster.no }) do
         for _, rv in ipairs(list) do revSum = revSum + (rv.rev or 0) end
     end
-    return table.concat({ ev.rev, #roster.yes, #roster.maybe, #roster.no, my and my.rev or 0, revSum }, ":")
+    return table.concat({
+        ev.rev, #roster.confirmed, #roster.yes, #roster.maybe, #roster.no,
+        ev.approval and 1 or 0, ev.wantedClasses or 0, my and my.rev or 0, revSum,
+    }, ":")
 end
 
 function EventsUI:RenderGrid()
@@ -927,7 +1074,7 @@ function EventsUI:RenderGrid()
         for _, it in ipairs(dayItems) do
             local ev = it.ev
             local roster = self:Roster(ev.id)
-            local myStatus = roster.myRsvp and roster.myRsvp.status or "none"
+            local myStatus = MyVisualStatus(ev, roster)
             local st = StatusOf(myStatus)
             local isSel = (ev.id == self.selectedEventId)
 
@@ -957,8 +1104,9 @@ function EventsUI:RenderGrid()
             card.title:SetShown(h >= 17 and laneW >= 22)
             Theme.SetGridTime(card.time, ev.startTs, ev.endTs, h >= 35 and laneW - 9 or 0)
             local size = EventSize(ev)
+            local activeCount = #roster.confirmed
             if narrow then
-                local compact = size and string.format("%d/%d", #roster.yes, size) or tostring(#roster.yes)
+                local compact = size and string.format("%d/%d", activeCount, size) or tostring(activeCount)
                 card.counts:SetText(compact)
                 card.counts:SetShown(h >= 34 and laneW >= 24)
             else
@@ -967,7 +1115,7 @@ function EventsUI:RenderGrid()
             end
 
             if size and h >= 24 and laneW >= 14 then
-                local frac = math.min(1, #roster.yes / size)
+                local frac = math.min(1, activeCount / size)
                 card.fill:SetWidth(math.max(1, (laneW - 8) * frac))
                 card.fill:SetShown(frac > 0)
                 card.fillBg:Show()
@@ -1051,7 +1199,7 @@ function EventsUI:RenderOverviewList()
     local y = 0
     for _, ev in ipairs(list) do
         local roster = self:Roster(ev.id)
-        local myStatus = roster.myRsvp and roster.myRsvp.status or "none"
+        local myStatus = MyVisualStatus(ev, roster)
         local st = StatusOf(myStatus)
 
         local row = Theme.Acquire(self.ovRowPool)
@@ -1063,7 +1211,10 @@ function EventsUI:RenderOverviewList()
         row.status:SetText(StatusText(myStatus, 11))
         row.when:SetText(Theme.LongDate(ev.startTs) .. "  " .. Theme.HM(ev.startTs) .. "-" .. Theme.HM(ev.endTs))
         local size = EventSize(ev)
-        local present = size and Theme.Color("GOLD", #roster.yes .. "/" .. size) .. "   " or ""
+        local activeCount = #roster.confirmed
+        local pendTag = (ev.approval and #roster.pending > 0) and Theme.Color("CYAN", " +" .. #roster.pending) or ""
+        local present = size and (Theme.Color("GOLD", activeCount .. "/" .. size) .. pendTag .. "   ")
+            or (pendTag ~= "" and (Theme.Color("GOLD", activeCount) .. pendTag .. "   ") or "")
         row.counts:SetText(present .. Theme.RoleCountsIcons(roster.roleCounts, 11))
         row.level:SetText(EventLevelLine(ev, true) or "")
         y = y + 56
@@ -1095,7 +1246,29 @@ function EventsUI:RenderEventDetail(ev)
     self.detLevel:SetText(levelLine or "")
     self.detLevel:SetShown(levelLine ~= nil)
     self.detLevelHover:SetShown(levelLine ~= nil)
-    self.detAuthor:SetPoint("TOPLEFT", levelLine and self.detLevel or self.detWhen, "BOTTOMLEFT", 0, -2)
+
+    local prevLine = levelLine and self.detLevel or self.detWhen
+    local wantedLine = EventWantedLine(ev)
+    self.detClasses:ClearAllPoints()
+    self.detClasses:SetPoint("TOPLEFT", prevLine, "BOTTOMLEFT", 0, -2)
+    self.detClasses:SetText(wantedLine or "")
+    self.detClasses:SetShown(wantedLine ~= nil)
+    self.detClassesHover:SetShown(wantedLine ~= nil)
+    if wantedLine then prevLine = self.detClasses end
+
+    self.detApproval:ClearAllPoints()
+    self.detApproval:SetPoint("TOPLEFT", prevLine, "BOTTOMLEFT", 0, -2)
+    if ev.approval then
+        self.detApproval:SetText(Theme.Icon(Theme.ICON.CLOCK, 11) .. " " .. L.APPROVAL_HEADER)
+        self.detApproval:Show()
+        prevLine = self.detApproval
+    else
+        self.detApproval:SetText("")
+        self.detApproval:Hide()
+    end
+
+    self.detAuthor:ClearAllPoints()
+    self.detAuthor:SetPoint("TOPLEFT", prevLine, "BOTTOMLEFT", 0, -2)
     self.detAuthor:SetText(string.format(L.EVENT_ORGANIZER, ns.FormatPlayerName(ev.author, ev.class, ev.level)))
     if ev.note and ev.note ~= "" then
         self.detNote:SetText(ev.note)
@@ -1108,14 +1281,20 @@ function EventsUI:RenderEventDetail(ev)
     end
 
     local isAuthor = (ev.author == ns.me)
-    self.detHeader:SetHeight(66 + (levelLine and 14 or 0) + (self.detNote:IsShown() and 30 or 0) + (isAuthor and 26 or 0))
+    self.detHeader:SetHeight(66
+        + (levelLine and 14 or 0)
+        + (wantedLine and 14 or 0)
+        + (ev.approval and 14 or 0)
+        + (self.detNote:IsShown() and 30 or 0)
+        + (isAuthor and 26 or 0))
     self:SetHeaderArt(instIds[1])
     self.detEditBtn:SetShown(isAuthor)
     self.detDelBtn:SetShown(isAuthor)
 
     local my = roster.myRsvp
     local myStatus = my and my.status or "none"
-    self.myStatusLabel:SetText(StatusText(myStatus))
+    local myVisStatus = MyVisualStatus(ev, roster)
+    self.myStatusLabel:SetText(StatusText(myVisStatus))
 
     local rolesToShow = (my and my.roles and my.roles > 0) and my.roles or (ns.db.lastRoles or ns.ROLE_DPS)
     local draft = self.draftRoles
@@ -1126,14 +1305,22 @@ function EventsUI:RenderEventDetail(ev)
         cb:SetChecked(ns.HasBit(rolesToShow, cb.bit))
     end
 
-    Theme.SetChipActive(self.btnYes,   myStatus == "yes",   C.STATUS_YES_BD,   C.STATUS_YES_BG)
+    local yesBd = (myVisStatus == "pending") and C.STATUS_PENDING_BD or C.STATUS_YES_BD
+    local yesBg = (myVisStatus == "pending") and C.STATUS_PENDING_BG or C.STATUS_YES_BG
+    Theme.SetChipActive(self.btnYes,   myStatus == "yes",   yesBd,            yesBg)
     Theme.SetChipActive(self.btnMaybe, myStatus == "maybe", C.STATUS_MAYBE_BD, C.STATUS_MAYBE_BG)
     Theme.SetChipActive(self.btnNo,    myStatus == "no",    C.STATUS_NO_BD,    C.STATUS_NO_BG)
 
-    local countsLine = string.format(L.ROSTER_COUNTS, #roster.yes, #roster.maybe, #roster.no)
-    if size then countsLine = countsLine .. "   " .. Theme.Color("GOLD", #roster.yes .. "/" .. size) end
+    local countsLine = RosterCountsLine(ev, roster)
+    if size then countsLine = countsLine .. "   " .. Theme.Color("GOLD", #roster.confirmed .. "/" .. size) end
     self.rosterCountsText:SetText(countsLine)
-    self.inviteAllBtn:SetEnabled(#roster.yes > 0)
+    if ev.approval then
+        self.inviteAllBtn:SetText(string.format(L.INVITE_CONFIRMED, #roster.confirmed))
+        self.inviteAllBtn:SetEnabled(#roster.confirmed > 0)
+    else
+        self.inviteAllBtn:SetText(L.INVITE_ALL)
+        self.inviteAllBtn:SetEnabled(#roster.yes > 0)
+    end
 
     Theme.ReleaseAll(self.rosterHeaderPool)
     Theme.ReleaseAll(self.rosterRowPool)
@@ -1153,7 +1340,7 @@ function EventsUI:RenderEventDetail(ev)
     end
 
     local inGroupSet = ns.GetCurrentGroupMembersSet()
-    local function AddPlayerRow(rv)
+    local function AddPlayerRow(rv, rowMode)
         local row = Theme.Acquire(self.rosterRowPool)
         row.who = rv.player
         row:ClearAllPoints()
@@ -1177,16 +1364,52 @@ function EventsUI:RenderEventDetail(ev)
         row.levelTip = sign and string.format(L[FIT_ROSTER[fit]], level, ns.GetEventLevelText(ev)) or nil
         row.name:SetText(dot .. icons .. ns.FormatPlayerName(rv.player, rv.class, level,
             sign and (level .. sign), sign and Theme.HEX[FIT_HEX[fit]]) .. flexTag)
+
+        local showAccept = isAuthor and ev.approval and (rowMode == "pending")
+        local showUnconfirm = isAuthor and ev.approval and (rowMode == "confirmed")
         local grouped = (not isMe) and (inGroupSet[rv.player] == true)
-        row.inGroupTag:SetShown(grouped)
-        row.inv:SetShown((not isMe) and (not grouped))
-        row.inv:SetEnabled(online ~= false)
-        row.msg:SetShown(not isMe)
+
+        row.acceptBtn:ClearAllPoints()
+        row.unconfirmBtn:ClearAllPoints()
+        row.name:ClearAllPoints()
+        row.name:SetPoint("LEFT", 5, 0)
+
+        if showAccept then
+            row.inv:Hide()
+            row.inGroupTag:Hide()
+            row.unconfirmBtn:Hide()
+            row.msg:SetShown(not isMe)
+            row.acceptBtn:SetPoint("RIGHT", isMe and -4 or -44, 0)
+            row.acceptBtn:Show()
+            row.name:SetPoint("RIGHT", row, "RIGHT", isMe and -68 or -108, 0)
+        elseif showUnconfirm then
+            row.acceptBtn:Hide()
+            row.inGroupTag:SetShown(grouped)
+            row.inv:SetShown((not isMe) and (not grouped))
+            row.inv:SetEnabled(online ~= false)
+            row.msg:SetShown(not isMe)
+            row.unconfirmBtn:SetPoint("RIGHT", isMe and -4 or -106, 0)
+            row.unconfirmBtn:Show()
+            row.name:SetPoint("RIGHT", row, "RIGHT", isMe and -28 or -130, 0)
+        else
+            row.acceptBtn:Hide()
+            row.unconfirmBtn:Hide()
+            row.inGroupTag:SetShown(grouped)
+            row.inv:SetShown((not isMe) and (not grouped))
+            row.inv:SetEnabled(online ~= false)
+            row.msg:SetShown(not isMe)
+            row.name:SetPoint("RIGHT", row, "RIGHT", -108, 0)
+        end
+
         row:SetAlpha((not isMe and online == false) and 0.62 or 1)
         y = y + 27
     end
 
-    -- Present grouped by primary role, with flex capability counts in headers
+    -- Confirmed (or all Signed up in open mode) grouped by primary role, with flex counts
+    if ev.approval and #roster.confirmed == 0 then
+        AddHeader(Theme.StatusIcon("confirmed", 12) .. " " .. L.ROSTER_CONFIRMED_EMPTY, C.TEXT_MUTED, nil)
+        y = y + 3
+    end
     for _, roleInfo in ipairs(ns.ROLES) do
         local list = roster.byRole[roleInfo.bit]
         local flexN = roster.flexCounts[roleInfo.bit] or 0
@@ -1196,12 +1419,24 @@ function EventsUI:RenderEventDetail(ev)
                 and string.format(L.ROSTER_FLEX_FMT, L[roleInfo.label], #list, flexN)
                 or string.format(L.ROSTER_GROUP_FMT, L[roleInfo.label], #list)
             AddHeader(iconPrefix .. title, C.GOLD, nil)
-            for _, rv in ipairs(list) do AddPlayerRow(rv) end
+            for _, rv in ipairs(list) do AddPlayerRow(rv, ev.approval and "confirmed" or nil) end
             y = y + 3
         end
     end
 
     local function FoldIcon(folded) return Theme.Icon(folded and Theme.ICON.PLUS or Theme.ICON.MINUS, 12) .. " " end
+
+    if ev.approval and #roster.pending > 0 then
+        AddHeader(FoldIcon(self.foldPending) .. Theme.StatusIcon("pending", 12) .. " " .. L.STATUS_PENDING .. " (" .. #roster.pending .. ")",
+            C.STATUS_PENDING_BD, function()
+                EventsUI.foldPending = not EventsUI.foldPending
+                EventsUI:RenderEventDetail(ev)
+            end)
+        if not self.foldPending then
+            for _, rv in ipairs(roster.pending) do AddPlayerRow(rv, "pending") end
+        end
+        y = y + 3
+    end
 
     if #roster.maybe > 0 then
         AddHeader(FoldIcon(self.foldMaybe) .. Theme.StatusIcon("maybe", 12) .. " " .. L.STATUS_MAYBE .. " (" .. #roster.maybe .. ")",
@@ -1234,13 +1469,14 @@ end
 -- Create / Edit Event Modal
 ---------------------------------------------------------------------------
 function EventsUI:CreateModal()
-    local m = Theme.CreateDialog("ScheduleWoWEventModal", self.ui.frame, L.CREATE_EVENT, 424, 548)
+    local m = Theme.CreateDialog("ScheduleWoWEventModal", self.ui.frame, L.CREATE_EVENT, 424, 580)
     m:ClearAllPoints()
     m:SetPoint("TOPRIGHT", self.ui.frame, "TOPRIGHT", -16, -42)
     m.mode = "raid"          -- "raid" | "dungeon" | "custom"
     m.selectedInsts = {}     -- ordered: the first pick is the event's main instance; empty = any raid/dungeon
     m.instFilterText = ""
     m.instMyLevelOnly = false
+    m.wantedClasses = 0
     m.dayTs = Theme.DayStart(Theme.Now())
     m.startMin = 20 * 60 + 30
     m.endMin = 23 * 60
@@ -1276,7 +1512,7 @@ function EventsUI:CreateModal()
     local instInset = Theme.CreateInset(m)
     instInset:SetPoint("TOPLEFT", 18, -82)
     instInset:SetPoint("TOPRIGHT", -18, -82)
-    instInset:SetHeight(228)
+    instInset:SetHeight(184)
     m.instInset = instInset
 
     -- Search + "My level" filter bar for the dungeon list
@@ -1343,11 +1579,11 @@ function EventsUI:CreateModal()
     m.titleHint = titleHint
 
     -- Date & time steppers (mouse wheel over a value steps it)
-    -- Keep the date/time and note fields together when the custom title replaces the list.
+    -- Keep the date/time, note, approval toggle, and wanted classes together in all modes.
     local fields = CreateFrame("Frame", nil, m)
-    fields:SetPoint("BOTTOMLEFT", 0, 84)
-    fields:SetPoint("BOTTOMRIGHT", 0, 84)
-    fields:SetHeight(142)
+    fields:SetPoint("BOTTOMLEFT", 0, 72)
+    fields:SetPoint("BOTTOMRIGHT", 0, 72)
+    fields:SetHeight(232)
     local pickerY = 0
     local function Row(label, y)
         local lbl = Theme.Font(fields, "GameFontNormal", C.GOLD)
@@ -1371,7 +1607,7 @@ function EventsUI:CreateModal()
     end)
     m.dateStep:SetPoint("TOPLEFT", 110, pickerY + 3)
 
-    Row(L.EVENT_START, pickerY - 32)
+    Row(L.EVENT_START, pickerY - 30)
     -- Start stays inside the picked day (0:00-23:45, no wrap) and drags the end along (same duration)
     local function ShiftStart(delta)
         local newStart = m.startMin + delta
@@ -1381,9 +1617,9 @@ function EventsUI:CreateModal()
         EventsUI:RefreshModalPickers()
     end
     m.startStep = Theme.Stepper(fields, 90, function() ShiftStart(-15) end, function() ShiftStart(15) end)
-    m.startStep:SetPoint("TOPLEFT", 110, pickerY - 29)
+    m.startStep:SetPoint("TOPLEFT", 110, pickerY - 27)
 
-    Row(L.EVENT_END, pickerY - 64)
+    Row(L.EVENT_END, pickerY - 60)
     m.endStep = Theme.Stepper(fields, 90, function()
         if m.endMin - 15 > m.startMin then
             m.endMin = m.endMin - 15
@@ -1395,18 +1631,18 @@ function EventsUI:CreateModal()
             EventsUI:RefreshModalPickers()
         end
     end)
-    m.endStep:SetPoint("TOPLEFT", 110, pickerY - 61)
+    m.endStep:SetPoint("TOPLEFT", 110, pickerY - 57)
 
     m.durationLabel = Theme.Font(fields, "GameFontHighlightSmall", C.GOLD)
-    m.durationLabel:SetPoint("LEFT", m.endStep, "RIGHT", 16, 16)
+    m.durationLabel:SetPoint("LEFT", m.endStep, "RIGHT", 16, 15)
 
     local noteLbl = Theme.Font(fields, "GameFontNormalSmall", C.TEXT_MUTED)
-    noteLbl:SetPoint("TOPLEFT", 18, pickerY - 98)
+    noteLbl:SetPoint("TOPLEFT", 18, pickerY - 90)
     noteLbl:SetText(L.EVENT_NOTE)
 
     local noteBox = CreateFrame("EditBox", nil, fields, "InputBoxTemplate")
-    noteBox:SetSize(376, 26)
-    noteBox:SetPoint("TOPLEFT", 24, pickerY - 116)
+    noteBox:SetSize(376, 24)
+    noteBox:SetPoint("TOPLEFT", 24, pickerY - 106)
     noteBox:SetAutoFocus(false)
     noteBox:SetMaxLetters(ns.MAX_NOTE_LEN)
     noteBox:SetScript("OnEscapePressed", function(sb) sb:ClearFocus() end)
@@ -1418,6 +1654,37 @@ function EventsUI:CreateModal()
         if m.mode == "custom" and m.titleBox and m.titleBox.SetFocus then m.titleBox:SetFocus() end
     end)
     m.noteBox = noteBox
+
+    -- Approval toggle ("Organizer validates roster")
+    local approvalCb = CreateFrame("CheckButton", nil, fields, "UICheckButtonTemplate")
+    approvalCb:SetSize(22, 22)
+    approvalCb:SetPoint("TOPLEFT", 15, pickerY - 135)
+    local approvalLbl = Theme.Font(approvalCb, "GameFontHighlightSmall", C.TEXT_LIGHT)
+    approvalLbl:SetPoint("LEFT", approvalCb, "RIGHT", 3, 0)
+    approvalLbl:SetText(L.EVENT_APPROVAL)
+    approvalCb:SetScript("OnEnter", function(selfCb)
+        GameTooltip:SetOwner(selfCb, "ANCHOR_RIGHT")
+        GameTooltip:AddLine(L.EVENT_APPROVAL, 1, 0.82, 0)
+        GameTooltip:AddLine(L.EVENT_APPROVAL_TIP, 1, 1, 1, true)
+        GameTooltip:Show()
+    end)
+    approvalCb:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    m.approvalCheck = approvalCb
+
+    -- Wanted classes selector (compact class-colored chips; empty = all classes welcome)
+    local classLbl = Theme.Font(fields, "GameFontNormalSmall", C.TEXT_MUTED)
+    classLbl:SetPoint("TOPLEFT", 18, pickerY - 163)
+    classLbl:SetText(L.EVENT_WANTED_CLASSES)
+
+    m.wantedAllBtn = Theme.Chip(fields, L.EVENT_WANTED_ALL, 54, 16, function()
+        m.wantedClasses = 0
+        EventsUI:RefreshModalClasses()
+    end)
+    m.wantedAllBtn:SetPoint("TOPRIGHT", -18, pickerY - 161)
+
+    m.fields = fields
+    m.classChipPool = Theme.Pool(function() return Theme.Chip(fields, "", 92, 20, nil, "CENTER") end)
+    m.classChips = {}
 
     m.delBtn = Theme.DangerButton(m, L.DELETE, 96, 24, function()
         local ev = (m.editEventId and ns:Events() and ns:Events()[m.editEventId]) or m.editEvent
@@ -1445,7 +1712,7 @@ function EventsUI:RefreshModalMode(resetScroll)
     end
 
     if m.mode == "custom" then
-        m:SetHeight(380)
+        m:SetHeight(450)
         m.instInset:Hide()
         m.multiHint:Hide()
         m.titleBox:Show()
@@ -1453,7 +1720,7 @@ function EventsUI:RefreshModalMode(resetScroll)
         return
     end
 
-    m:SetHeight(548)
+    m:SetHeight(580)
     m.titleBox:Hide()
     m.titleHint:Hide()
     m.instInset:Show()
@@ -1570,6 +1837,48 @@ function EventsUI:ToggleModalInstance(id)
     self:RefreshModalMode()
 end
 
+function EventsUI:ToggleModalClass(classBit)
+    local m = self.modal
+    if not m or not classBit then return end
+    local mask = m.wantedClasses or 0
+    if ns.HasBit(mask, classBit) then
+        m.wantedClasses = mask - classBit
+    else
+        m.wantedClasses = mask + classBit
+    end
+    self:RefreshModalClasses()
+end
+
+function EventsUI:RefreshModalClasses()
+    local m = self.modal
+    if not m or not m.classChipPool then return end
+    Theme.ReleaseAll(m.classChipPool)
+    wipe(m.classChips)
+    local mask = ns.NormalizeWantedClasses(m.wantedClasses)
+    m.wantedClasses = mask
+    Theme.SetChipActive(m.wantedAllBtn, mask == 0, C.BORDER_GOLD, C.SELECTED_BG)
+
+    local list = ns.GetFactionClasses(mask)
+    for idx, info in ipairs(list) do
+        local col = (idx - 1) % 4
+        local row = math.floor((idx - 1) / 4)
+        local chip = Theme.Acquire(m.classChipPool)
+        chip:ClearAllPoints()
+        chip:SetPoint("TOPLEFT", m.fields, "TOPLEFT", 18 + col * 96, -182 - row * 24)
+        local active = ns.HasBit(mask, info.bit)
+        local r, g, b = ns.GetClassColorRGB(info.token)
+        local hex = ns.GetClassColorHex(info.token)
+        local mark = active and (Theme.Icon(Theme.ICON.CHECK, 12) .. " ") or ""
+        chip.txt:SetText(mark .. "|cff" .. hex .. (L[info.label] or info.token) .. "|r")
+        Theme.SetChipActive(chip, active, { r, g, b, 0.95 }, { r * 0.25, g * 0.25, b * 0.25, 0.92 })
+        chip:SetAlpha(active and 1 or 0.78)
+        chip.classToken = info.token
+        chip.classBit = info.bit
+        chip:SetScript("OnClick", function() EventsUI:ToggleModalClass(info.bit) end)
+        m.classChips[info.token] = chip
+    end
+end
+
 function EventsUI:RefreshModalPickers()
     local m = self.modal
     if not m then return end
@@ -1625,7 +1934,10 @@ function EventsUI:OpenCreateModal(prefillStart, prefillEnd)
     end
     m.titleBox:SetText("")
     m.noteBox:SetText("")
+    m.approvalCheck:SetChecked(false)
+    m.wantedClasses = 0
     self:RefreshModalMode(true)
+    self:RefreshModalClasses()
     self:RefreshModalPickers()
     m:Show()
 end
@@ -1667,7 +1979,10 @@ function EventsUI:OpenEditModal(ev)
         m.instSearch:ClearFocus()
     end
     m.noteBox:SetText(ev.note or "")
+    m.approvalCheck:SetChecked(ev.approval == true)
+    m.wantedClasses = ns.NormalizeWantedClasses(ev.wantedClasses)
     self:RefreshModalMode(true)
+    self:RefreshModalClasses()
     self:RefreshModalPickers()
     m:Show()
 end
@@ -1709,6 +2024,8 @@ function EventsUI:SubmitModal()
         startTs = startTs,
         endTs = endTs,
         note = m.noteBox:GetText() or "",
+        approval = m.approvalCheck and m.approvalCheck:GetChecked() and true or false,
+        wantedClasses = m.wantedClasses or 0,
     }
 
     local res

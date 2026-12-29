@@ -3602,6 +3602,340 @@ RunTest("34. Event level range: fit, sign-up confirmation, roster marks, /g and 
 end)
 
 ---------------------------------------------------------------------------
+-- TEST 35: Organizer approval (Confirmed / Pending), sync, security, invites, alerts & wire compat
+---------------------------------------------------------------------------
+RunTest("35. Organizer approval: Confirmed/Pending, security, invites, alerts & wire v2 compat", function()
+    Bus:Reset()
+    local a = CreateClient({ name = "Alice Aube", class = "WARRIOR", level = 60, locale = "enUS" })
+    local b = CreateClient({ name = "Bruno Brume", class = "PRIEST", level = 60, locale = "enUS" })
+    local c = CreateClient({ name = "Clara Clair", class = "MAGE", level = 60, locale = "enUS" })
+    local d = CreateClient({ name = "Dorian Dore", class = "ROGUE", level = 60, locale = "enUS" })
+    local e = CreateClient({ name = "Elena Eclat", class = "HUNTER", level = 60, locale = "enUS" })
+    local f = CreateClient({ name = "Felix Flamme", class = "WARLOCK", level = 60, locale = "enUS" })
+    local all = { a, b, c, d, e, f }
+    Bus.guildMembers = {}
+    for _, cl in ipairs(all) do Bus.guildMembers[#Bus.guildMembers + 1] = cl.name end
+    for _, cl in ipairs(all) do cl:FireEvent("GUILD_ROSTER_UPDATE") end
+    Bus:FlushAll()
+
+    local now = Bus.nowServer
+    local ev = a.ns:AddEvent({
+        instances = { "scholo" },
+        startTs = now + 7200,
+        endTs = now + 14400,
+        approval = true,
+    })
+    assert(ev and ev.approval == true and #ev.accepted == 0, "approval event created")
+    Bus:FlushAll()
+    assert(b.ns:Events()[ev.id] and b.ns:Events()[ev.id].approval == true, "approval flag synced")
+
+    -- a. Creator is auto-confirmed when signing up yes; guildmates arrive as Pending
+    a.ns:SetMyRSVP(ev.id, "yes", 1) -- Tank
+    Bus:Advance(2)
+    d.ns:SetMyRSVP(ev.id, "yes", 4) -- DPS (signed up earlier than b/c/e/f!)
+    Bus:Advance(2)
+    e.ns:SetMyRSVP(ev.id, "yes", 4) -- DPS
+    Bus:Advance(2)
+    b.ns:SetMyRSVP(ev.id, "yes", 2) -- Heal
+    Bus:Advance(2)
+    c.ns:SetMyRSVP(ev.id, "yes", 4) -- DPS
+    Bus:Advance(2)
+    f.ns:SetMyRSVP(ev.id, "yes", 4) -- DPS
+    Bus:FlushAll()
+
+    local rA = a.ns:GetEventRoster(ev.id)
+    assert(rA.approval and #rA.yes == 6 and #rA.confirmed == 1 and #rA.pending == 5,
+        string.format("creator auto-confirmed, 5 pending (got conf=%d pend=%d)", #rA.confirmed, #rA.pending))
+    assert(rA.myConfirmed and not rA.myPending, "creator is confirmed")
+    assert(rA.roleCounts[1] == 1 and rA.roleCounts[2] == 0 and rA.roleCounts[4] == 0, "roleCounts count confirmed only")
+    local rB = b.ns:GetEventRoster(ev.id)
+    assert(rB.myPending and not rB.myConfirmed, "applicant sees Pending")
+
+    -- b. Non-author cannot confirm; forged 2V from non-author is rejected
+    local res, err = b.ns:SetEventAccepted(ev.id, b.name, true)
+    assert(not res and err == "not_author", "only creator may confirm")
+    local forged = {
+        id = ev.id, author = a.name, class = "WARRIOR", level = 60,
+        instanceId = "scholo", extraInstances = {}, title = "",
+        startTs = ev.startTs, endTs = ev.endTs, note = "",
+        approval = true, wantedClasses = 0, accepted = { a.name, b.name },
+        rev = ev.rev + 10, deleted = false, updatedAt = ev.rev + 10,
+    }
+    local okForge = c.ns:ApplyEvent(forged, b.name, false)
+    assert(not okForge, "direct event update from non-author must be rejected")
+
+    -- c. Organizer picks b, c, f (later sign-ups!) + leaves earlier d, e pending
+    assert(a.ns:SetEventAccepted(ev.id, b.name, true), "confirm Bruno")
+    assert(a.ns:SetEventAccepted(ev.id, c.name, true), "confirm Clara")
+    assert(a.ns:SetEventAccepted(ev.id, f.name, true), "confirm Felix")
+    Bus:FlushAll()
+
+    local rC = c.ns:GetEventRoster(ev.id)
+    assert(#rC.confirmed == 4 and #rC.pending == 2, "4 confirmed, 2 pending synced")
+    assert(rC.myConfirmed and not rC.myPending, "Clara sees Confirmed")
+    assert(d.ns:GetEventRoster(ev.id).myPending, "Dorian stays Pending")
+
+    -- d. Alerts: Clara got confirmed alert + sound; pending Dorian did NOT get confirmed alert
+    Bus:Advance(12)
+    Bus:FlushAll()
+    local cConfirmed = false
+    for _, line in ipairs(c.logs) do
+        if line:find("confirmed for", 1, true) then cConfirmed = true end
+    end
+    assert(cConfirmed and #c.sounds >= 1, "confirmed player receives alert and sound")
+    local dConfirmed = false
+    for _, line in ipairs(d.logs) do
+        if line:find("confirmed for", 1, true) then dConfirmed = true end
+    end
+    assert(not dConfirmed and #d.sounds == 0, "pending player does not get confirmed alert")
+
+    -- e. Invites: InviteEventPresent invites ONLY confirmed players (b, c, f), NOT earlier d/e
+    a.invitesSent = {}
+    local invited = a.ns.GroupInvite:InviteEventPresent(ev.id)
+    for _ = 1, 10 do Bus:Advance(0.4) end
+    assert(invited == 3 and #a.invitesSent == 3, "invited 3 confirmed players, got " .. #a.invitesSent)
+    local invSet = {}
+    for _, n in ipairs(a.invitesSent) do invSet[n] = true end
+    assert(invSet[b.name] and invSet[c.name] and invSet[f.name] and not invSet[d.name] and not invSet[e.name],
+        "invites strictly follow organizer's confirmed list, not first-come-first-served")
+
+    -- f. Confirmed player going Absent frees the spot immediately; unconfirm notifies player
+    f.ns:SetMyRSVP(ev.id, "no", 0)
+    Bus:FlushAll()
+    assert(#a.ns:GetEventRoster(ev.id).confirmed == 3, "absent player leaves confirmed roster")
+    assert(a.ns:SetEventAccepted(ev.id, c.name, false), "unconfirm Clara")
+    Bus:FlushAll()
+    Bus:Advance(12)
+    local cUnconf = false
+    for _, line in ipairs(c.logs) do
+        if line:find("back to pending", 1, true) then cUnconf = true end
+    end
+    assert(cUnconf, "unconfirmed player receives pending notice")
+
+    -- g. Creator can unconfirm themselves and toggling roles does not re-confirm them
+    assert(a.ns:SetEventAccepted(ev.id, a.name, false), "creator can unconfirm self")
+    assert(not a.ns:GetEventRoster(ev.id).myConfirmed, "creator is pending after unconfirm")
+    a.ns:SetMyRSVP(ev.id, "yes", 5) -- role toggle while already yes
+    assert(not a.ns:GetEventRoster(ev.id).myConfirmed, "role change does not force re-confirm")
+
+    -- h. 15-min reminder skips pending players (Dorian) and fires for confirmed player (Bruno)
+    local bSoundsBefore, dSoundsBefore = #b.sounds, #d.sounds
+    Bus.nowServer = ev.startTs - 10 * 60 -- 10 min before start
+    b.ns.Alerts:Tick()
+    d.ns.Alerts:Tick()
+    assert(#b.sounds == bSoundsBefore + 1, "confirmed player gets 15-min reminder")
+    assert(#d.sounds == dSoundsBefore, "pending player does NOT get 15-min reminder")
+    Bus.nowServer = now + 200 -- restore clock for remaining checks
+
+    -- i. 40-player raid chunking stress test (strict <= 250 bytes per frame!)
+    local raid = a.ns:AddEvent({
+        instances = { "ony" }, startTs = now + 86400, endTs = now + 93600,
+        approval = true, wantedClasses = a.ns.CLASS_BIT.MAGE + a.ns.CLASS_BIT.PRIEST,
+    })
+    local bigAccepted = {}
+    for i = 1, 40 do bigAccepted[i] = string.format("Raider%02d Stormwind", i) end
+    raid.accepted = a.ns.NormalizeAccepted(bigAccepted)
+    raid.rev = a.ns:NextRev()
+    a.ns.Comm:BroadcastEvents({ raid })
+    Bus:FlushAll(300)
+    local rSync = b.ns:Events()[raid.id]
+    assert(rSync and rSync.approval and #rSync.accepted == 40, "40 confirmed raiders sync cleanly via 2P chunking")
+    assert(Bus.maxPacketBytes <= MAX_WIRE_BYTES, "wire cap respected even for 40 confirmed raiders")
+
+    -- j. Same-rev relay repair (v1.1 13-field relay -> v1.2 complete copy) & anti-injection guard
+    local repEv = a.ns:AddEvent({
+        instances = { "bmh" }, startTs = now + 10000, endTs = now + 17200,
+        approval = true, wantedClasses = a.ns.CLASS_BIT.PRIEST, accepted = { a.name },
+    })
+    -- Stripped 13-field relay arrives first at b
+    local stripped = {
+        id = repEv.id, author = a.name, class = "WARRIOR", level = 60,
+        instanceId = "bmh", extraInstances = {}, title = "",
+        startTs = repEv.startTs, endTs = repEv.endTs, note = "",
+        rev = repEv.rev, deleted = false, updatedAt = repEv.rev,
+    }
+    assert(b.ns:ApplyEvent(stripped, c.name, true), "stripped relay stored")
+    assert(not b.ns:Events()[repEv.id].approval and b.ns:Events()[repEv.id].wantedClasses == 0, "stripped lost v1.2 fields")
+    Bus:FlushAll()
+    local fixed = b.ns:Events()[repEv.id]
+    assert(fixed.approval and fixed.wantedClasses == a.ns.CLASS_BIT.PRIEST and #fixed.accepted == 1,
+        "complete v1.2 copy repairs stripped relay at same rev")
+
+    -- Direct open event must NOT accept forged v1.2 fields via same-rev relay
+    local openEv = a.ns:AddEvent({ instances = { "bmh" }, startTs = now + 20000, endTs = now + 27200 })
+    Bus:FlushAll()
+    local injected = {
+        id = openEv.id, author = a.name, class = "WARRIOR", level = 60,
+        instanceId = "bmh", extraInstances = {}, title = "",
+        startTs = openEv.startTs, endTs = openEv.endTs, note = "",
+        approval = true, wantedClasses = 64, accepted = {},
+        rev = openEv.rev, deleted = false, updatedAt = openEv.rev,
+    }
+    assert(not b.ns:ApplyEvent(injected, c.name, true), "relay cannot inject approval onto a direct open event")
+
+    -- Malformed wire frames (bad flag, out-of-range bitmask, >50 accepted) rejected
+    local _, oeid = a.ns.ParseOwnedId(openEv.id)
+    local function toB36(n)
+        local chars, out = "0123456789abcdefghijklmnopqrstuvwxyz", ""
+        repeat out = chars:sub(n % 36 + 1, n % 36 + 1) .. out; n = math.floor(n / 36) until n == 0
+        return out
+    end
+    local base = table.concat({ a.name, toB36(oeid), toB36(openEv.rev + 5), "WA", "60", "bmh", "",
+        toB36(openEv.startTs), toB36(7200), "", "0", "0", "" }, "^")
+    b.ns.Comm:OnMessage(b.ns.PREFIX, "2V~" .. base .. "^2^0^", "GUILD", a.name .. "-ForeverRealm")
+    b.ns.Comm:OnMessage(b.ns.PREFIX, "2V~" .. base .. "^1^zzz^", "GUILD", a.name .. "-ForeverRealm")
+    local tooMany = {}
+    for i = 1, 51 do tooMany[i] = "Player" .. i end
+    b.ns.Comm:OnMessage(b.ns.PREFIX, "2V~" .. base .. "^1^0^" .. table.concat(tooMany, ","), "GUILD", a.name .. "-ForeverRealm")
+    assert(b.ns:Events()[openEv.id].rev == openEv.rev, "all malformed v1.2 wire frames rejected")
+
+    -- Turning approval off clears accepted and emits 13 fields again
+    assert(a.ns:UpdateEvent(repEv.id, { approval = false, wantedClasses = 0 }), "switch back to open")
+    assert(#repEv.accepted == 0 and not repEv.approval, "accepted cleared when switching back to open")
+    local mark = #Bus.allSentPackets
+    Bus:FlushAll()
+    local sent13 = false
+    for i = mark + 1, #Bus.allSentPackets do
+        local m = Bus.allSentPackets[i].msg
+        if m:find("^2V~") and m:find(toB36(repEv.rev), 1, true) then
+            local cnt = 0
+            for _ in (m:sub(4) .. "^"):gmatch("([^%^]*)%^") do cnt = cnt + 1 end
+            if cnt == 13 then sent13 = true end
+        end
+    end
+    assert(sent13, "open event without wanted classes returns to 13 fields on wire")
+end)
+
+---------------------------------------------------------------------------
+-- TEST 36: Wanted classes, sign-up confirmation, /g & Discord, and Approval/Class UI
+---------------------------------------------------------------------------
+RunTest("36. Wanted classes & Approval UI: faction classes, confirmation, sharing, modal & roster controls", function()
+    Bus:Reset()
+    local a = CreateClient({ name = "Alice Aube", class = "WARRIOR", level = 60, locale = "enUS", faction = "Alliance" })
+    local b = CreateClient({ name = "Bruno Brume", class = "MAGE", level = 60, locale = "enUS", faction = "Alliance" })
+    local c = CreateClient({ name = "Clara Clair", class = "ROGUE", level = 12, locale = "enUS", faction = "Alliance" })
+    local h = CreateClient({ name = "Hakon Horde", class = "SHAMAN", level = 60, locale = "frFR", faction = "Horde" })
+    Bus.guildMembers = { a.name, b.name, c.name }
+    Bus.guildLevels = { [a.name] = 60, [b.name] = 60, [c.name] = 12 }
+    for _, cl in ipairs({ a, b, c }) do cl:FireEvent("GUILD_ROSTER_UPDATE") end
+    Bus:FlushAll()
+
+    -- a. Faction classes: Alliance has Paladin (no Shaman), Horde has Shaman (no Paladin)
+    local allySet, hordeSet = {}, {}
+    for _, info in ipairs(a.ns.GetFactionClasses()) do allySet[info.token] = true end
+    for _, info in ipairs(h.ns.GetFactionClasses()) do hordeSet[info.token] = true end
+    assert(allySet.PALADIN and not allySet.SHAMAN and CountTable(allySet) == 8, "Alliance has 8 Forever classes")
+    assert(hordeSet.SHAMAN and not hordeSet.PALADIN and CountTable(hordeSet) == 8, "Horde has 8 Forever classes")
+    assert(a.ns.FormatWantedClasses(a.ns.CLASS_BIT.MAGE + a.ns.CLASS_BIT.PRIEST, false) == "Priest, Mage", "EN wanted classes")
+    assert(h.ns.FormatWantedClasses(h.ns.CLASS_BIT.MAGE + h.ns.CLASS_BIT.PRIEST, false) == "Prêtre, Mage", "FR wanted classes")
+
+    -- b. Create via modal: approval checked + Mage & Priest selected
+    local popups = {}
+    for _, cl in ipairs({ a, b, c }) do
+        InstallUIMock(cl)
+        cl.env.StaticPopupDialogs = {}
+        cl.env.StaticPopup_Show = function(_, text, _, data)
+            popups[#popups + 1] = { who = cl.name, text = text, data = data }
+            return {}
+        end
+        cl.ns.UI:Toggle()
+        cl.ns.UI:SelectTab(2)
+    end
+    local EA, EB, EC = a.ns.EventsUI, b.ns.EventsUI, c.ns.EventsUI
+    EA:OpenCreateModal()
+    local m = EA.modal
+    m.mode = "dungeon"
+    m.selectedInsts = {}
+    EA:RefreshModalMode()
+    EA:ToggleModalInstance("dm")
+    m.approvalCheck:SetChecked(true)
+    EA:ToggleModalClass(a.ns.CLASS_BIT.MAGE)
+    EA:ToggleModalClass(a.ns.CLASS_BIT.PRIEST)
+    m.dayTs = a.ns.Theme.DayStart(Bus.nowServer + 86400)
+    EA:SubmitModal()
+    Bus:FlushAll()
+
+    local ev = a.ns:Events()[EA.selectedEventId]
+    assert(ev and ev.approval and ev.wantedClasses == (a.ns.CLASS_BIT.MAGE + a.ns.CLASS_BIT.PRIEST),
+        "modal saved approval and wanted classes")
+    EA:OpenEditModal(ev)
+    assert(m.approvalCheck:GetChecked() and m.wantedClasses == ev.wantedClasses, "edit modal reloads approval & classes")
+    m.wantedAllBtn._scripts.OnClick()
+    assert(m.wantedClasses == 0, "'All' chip clears wanted classes")
+    m:Hide()
+
+    -- c. Sign-up confirmation: matching class (Bruno Mage) -> direct; non-matching + low level (Clara Rogue 12) -> single combined popup
+    EB:SelectEvent(ev.id)
+    EB:CommitCheckin("yes")
+    assert(#popups == 0 and b.ns:GetEventRoster(ev.id).myPending, "wanted class signs up directly as Pending")
+
+    EC:SelectEvent(ev.id)
+    EC:CommitCheckin("yes")
+    assert(#popups == 1 and popups[1].text:find("level 15", 1, true) and popups[1].text:find("Priest, Mage", 1, true),
+        "low level + non-wanted class prompts once with combined warning, got: " .. tostring(popups[1] and popups[1].text))
+    assert(not c.ns:GetEventRoster(ev.id).myRsvp, "not saved until confirmed")
+    popups[1].data.fn()
+    assert(c.ns:GetEventRoster(ev.id).myPending, "confirmed popup signs up as Pending")
+
+    -- Non-matching class at valid level -> class-only popup
+    c.level = 18
+    EC:CommitCheckin("no")
+    EC:CommitCheckin("yes")
+    assert(#popups == 2 and popups[2].text:find("wanted classes are Priest, Mage (you are Rogue)", 1, true),
+        "class-only warning when level fits, got: " .. tostring(popups[2] and popups[2].text))
+    popups[2].data.fn()
+    Bus:FlushAll()
+
+    -- d. Sharing (/g and Discord): confirmed counts, wanted classes, pending section
+    EA:SelectEvent(ev.id)
+    a.ns.UI:Refresh()
+    assert(EA.detClasses:IsShown() and EA.detClasses:GetText():find("Mage", 1, true), "detail header shows wanted classes")
+    assert(EA.detApproval:IsShown() and EA.detApproval:GetText():find("Roster validated", 1, true), "detail header shows approval badge")
+    assert(not EA.inviteAllBtn:IsEnabled() and EA.inviteAllBtn:GetText() == "Invite confirmed (0)",
+        "invite button disabled with 0 confirmed, got " .. EA.inviteAllBtn:GetText())
+
+    -- e. Creator clicks Confirm on Bruno via roster row; non-creator sees no accept/unconfirm buttons
+    local function FindRow(eui, who)
+        for i = 1, eui.rosterRowPool.used do
+            local r = eui.rosterRowPool.items[i]
+            if r.who == who then return r end
+        end
+    end
+    local brunoRowA = FindRow(EA, b.name)
+    assert(brunoRowA and brunoRowA.acceptBtn:IsShown() and not brunoRowA.unconfirmBtn:IsShown(),
+        "creator sees Confirm button on pending row")
+    brunoRowA.acceptBtn._scripts.OnClick()
+    Bus:FlushAll()
+    for _, cl in ipairs({ a, b, c }) do cl.ns.UI:Refresh() end
+
+    assert(EA.inviteAllBtn:IsEnabled() and EA.inviteAllBtn:GetText() == "Invite confirmed (1)",
+        "invite button updates to confirmed count")
+    local brunoConfA = FindRow(EA, b.name)
+    assert(brunoConfA and brunoConfA.unconfirmBtn:IsShown() and not brunoConfA.acceptBtn:IsShown(),
+        "creator sees Unconfirm button on confirmed row")
+    local brunoRowB = FindRow(EB, b.name)
+    assert(brunoRowB and not brunoRowB.acceptBtn:IsShown() and not brunoRowB.unconfirmBtn:IsShown(),
+        "non-creator sees neither Confirm nor Unconfirm")
+    assert(EB.myStatusLabel:GetText():find("Confirmed", 1, true), "Bruno sees Confirmed status")
+    assert(EC.myStatusLabel:GetText():find("Pending", 1, true), "Clara sees Pending status")
+
+    local gMsg = a.ns.FormatGuildAnnouncement(ev)
+    assert(gMsg:find("(1/5:", 1, true) and gMsg:find("Need: Priest, Mage", 1, true) and #gMsg <= 245,
+        "/g announce uses confirmed count and wanted classes, got: " .. gMsg)
+    local dMsg = a.ns.FormatDiscordExport(ev)
+    assert(dMsg:find("**The Deadmines (lvl 15-22)** (1/5)", 1, true)
+        and dMsg:find("Wanted classes: Priest, Mage", 1, true)
+        and dMsg:find("- **Pending (1):** Clara Clair", 1, true),
+        "Discord export includes confirmed count, wanted classes, and pending section, got:\n" .. dMsg)
+
+    -- Unconfirm via UI button moves Bruno back to pending
+    brunoConfA.unconfirmBtn._scripts.OnClick()
+    Bus:FlushAll()
+    assert(#a.ns:GetEventRoster(ev.id).confirmed == 0 and #a.ns:GetEventRoster(ev.id).pending == 2,
+        "Unconfirm button moves player back to pending")
+end)
+
+---------------------------------------------------------------------------
 -- Summary
 ---------------------------------------------------------------------------
 print(string.format("\n=== ScheduleWoW Test Summary: %d passed, %d failed ===", passed, failed))

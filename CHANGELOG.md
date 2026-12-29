@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.0
+
+- **Organizer-validated roster (opt-in per event):** check **Organizer validates roster** when creating or editing an event to pick who gets in instead of first-come, first-served.
+  - Guildmates who sign up start as **Pending** (cyan status & pocketwatch icon). Only the event creator can click **Confirm** (or move a player back to **Pending**). The creator is auto-confirmed when signing up.
+  - **Invite confirmed** invites only confirmed players.
+  - Local alerts let you know when the organizer confirms you (or moves you back to pending), and the 15-minute reminder only triggers for confirmed players.
+- **Wanted classes:** pick wanted faction classes in the event modal (optional). They appear in class colors on the event header, tooltips, **Announce /g** and **Discord** export. Signing up with another class asks for a confirmation without blocking.
+- **Wire protocol v2:** fully backward-compatible with guildmates on v0.4–v1.1 (zero extra bytes on open events).
+
 ## 1.1.0
 
 - **Level range on events:** the event detail, the week list and the tooltips show the level range of the chosen dungeons or raids, and whether your level fits: green (fits), red (too low) or yellow (above). With several dungeons, one that fits is enough; hover the line to see the range of each.

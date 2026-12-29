@@ -62,14 +62,16 @@ Theme.C = {
     DANGER_BD     = { 0.780, 0.280, 0.280, 0.92 },
 
     -- Event status colors
-    STATUS_YES_BG   = { 0.090, 0.330, 0.170, 0.88 },
-    STATUS_YES_BD   = { 0.250, 0.840, 0.380, 0.98 },
-    STATUS_MAYBE_BG = { 0.380, 0.270, 0.070, 0.88 },
-    STATUS_MAYBE_BD = { 0.960, 0.720, 0.160, 0.98 },
-    STATUS_NO_BG    = { 0.250, 0.120, 0.140, 0.84 },
-    STATUS_NO_BD    = { 0.950, 0.510, 0.510, 0.96 },
-    STATUS_NONE_BG  = { 0.130, 0.180, 0.290, 0.88 },
-    STATUS_NONE_BD  = { 0.420, 0.580, 0.860, 0.92 },
+    STATUS_YES_BG     = { 0.090, 0.330, 0.170, 0.88 },
+    STATUS_YES_BD     = { 0.250, 0.840, 0.380, 0.98 },
+    STATUS_PENDING_BG = { 0.080, 0.250, 0.340, 0.88 },
+    STATUS_PENDING_BD = { 0.340, 0.780, 0.960, 0.98 },
+    STATUS_MAYBE_BG   = { 0.380, 0.270, 0.070, 0.88 },
+    STATUS_MAYBE_BD   = { 0.960, 0.720, 0.160, 0.98 },
+    STATUS_NO_BG      = { 0.250, 0.120, 0.140, 0.84 },
+    STATUS_NO_BD      = { 0.950, 0.510, 0.510, 0.96 },
+    STATUS_NONE_BG    = { 0.130, 0.180, 0.290, 0.88 },
+    STATUS_NONE_BD    = { 0.420, 0.580, 0.860, 0.92 },
 }
 local C = Theme.C
 
@@ -100,7 +102,8 @@ function Theme.Icon(path, size)
 end
 
 function Theme.StatusIcon(status, size)
-    if status == "yes" then return Theme.Icon(Theme.ICON.YES, size) end
+    if status == "yes" or status == "confirmed" then return Theme.Icon(Theme.ICON.YES, size) end
+    if status == "pending" then return Theme.Icon(Theme.ICON.CLOCK, size) end
     if status == "maybe" then return Theme.Icon(Theme.ICON.MAYBE, size) end
     if status == "no" then return Theme.Icon(Theme.ICON.NO, size) end
     return ""

@@ -3,7 +3,7 @@
 local ADDON, ns = ...
 local L = ns.L
 
-ns.VERSION = "1.1.0"
+ns.VERSION = "1.2.0"
 ns.SCHEMA_VERSION = 2
 ns.PREFIX = "SchedWoW" -- Addon message prefix (max 16 chars)
 ns.LOGO = "Interface\\AddOns\\" .. ADDON .. "\\Media\\Logo" -- 128x128 circular TGA crest (portrait, minimap, addon list)
@@ -90,6 +90,8 @@ ns.MAX_TITLE_LEN = 40
 ns.MAX_NOTE_LEN = 100
 -- Instances one event can offer ("Thanes or Ruins, depending on who comes").
 ns.MAX_EVENT_INSTANCES = 4
+-- Maximum players an organizer can mark as confirmed on a single event (40-player raid + buffer).
+ns.MAX_EVENT_ACCEPTED = 50
 
 local VALID_RSVP_STATUS = { yes = true, maybe = true, no = true }
 
@@ -98,6 +100,102 @@ ns.VALID_CLASSES = {
     PRIEST = true, DEATHKNIGHT = true, SHAMAN = true, MAGE = true,
     WARLOCK = true, MONK = true, DRUID = true, DEMONHUNTER = true, EVOKER = true,
 }
+
+-- Playable WoW: Forever classes in display order, with stable bit positions for wire encoding.
+ns.CLASSES = {
+    { token = "WARRIOR", bit = 1,   label = "CLASS_WARRIOR" },
+    { token = "PALADIN", bit = 2,   label = "CLASS_PALADIN", faction = "Alliance" },
+    { token = "HUNTER",  bit = 4,   label = "CLASS_HUNTER" },
+    { token = "ROGUE",   bit = 8,   label = "CLASS_ROGUE" },
+    { token = "PRIEST",  bit = 16,  label = "CLASS_PRIEST" },
+    { token = "SHAMAN",  bit = 32,  label = "CLASS_SHAMAN",  faction = "Horde" },
+    { token = "MAGE",    bit = 64,  label = "CLASS_MAGE" },
+    { token = "WARLOCK", bit = 128, label = "CLASS_WARLOCK" },
+    { token = "DRUID",   bit = 256, label = "CLASS_DRUID" },
+}
+ns.ALL_WANTED_CLASSES = 511
+ns.CLASS_BIT = {}
+ns.CLASS_INFO = {}
+for _, info in ipairs(ns.CLASSES) do
+    ns.CLASS_BIT[info.token] = info.bit
+    ns.CLASS_INFO[info.token] = info
+end
+
+function ns.GetFactionClasses(extraMask)
+    local faction = UnitFactionGroup and UnitFactionGroup("player") or nil
+    local out = {}
+    for _, info in ipairs(ns.CLASSES) do
+        local keep = (not info.faction) or (not faction) or (info.faction == faction)
+            or (extraMask and ns.HasBit(extraMask, info.bit))
+        if keep then out[#out + 1] = info end
+    end
+    return out
+end
+
+function ns.GetClassLabel(token)
+    local norm = ns.NormalizeClassToken(token)
+    local info = ns.CLASS_INFO[norm]
+    if info and L[info.label] then return L[info.label] end
+    return norm ~= "" and norm or ""
+end
+
+function ns.NormalizeWantedClasses(mask)
+    if not ns.IsFiniteInt(mask) or mask <= 0 then return 0 end
+    return bit.band(mask, ns.ALL_WANTED_CLASSES)
+end
+
+function ns.NormalizeAccepted(list)
+    local out, seen = {}, {}
+    if type(list) ~= "table" then return out end
+    for _, name in ipairs(list) do
+        local norm = ns.Normalize(name)
+        if norm and ns.ValidOwnerName(norm) and not seen[norm] then
+            seen[norm] = true
+            out[#out + 1] = norm
+            if #out >= ns.MAX_EVENT_ACCEPTED then break end
+        end
+    end
+    table.sort(out)
+    return out
+end
+
+function ns.IsEventAccepted(ev, playerName)
+    if not ev or not ev.accepted or not playerName then return false end
+    for _, name in ipairs(ev.accepted) do
+        if name == playerName then return true end
+    end
+    return false
+end
+
+-- How a class fits an event's wanted classes: "ok" (wanted), "other" (not among wanted),
+-- or nil when the event accepts any class or the player's class is unknown.
+function ns.GetEventClassFit(ev, classToken)
+    local mask = ev and ns.NormalizeWantedClasses(ev.wantedClasses) or 0
+    if mask == 0 then return nil end
+    local tok = ns.NormalizeClassToken(classToken)
+    if tok == "" then return nil end
+    local b = ns.CLASS_BIT[tok]
+    if b and ns.HasBit(mask, b) then return "ok" end
+    return "other"
+end
+
+function ns.FormatWantedClasses(mask, colored)
+    mask = ns.NormalizeWantedClasses(mask)
+    if mask == 0 then return nil end
+    local parts = {}
+    for _, info in ipairs(ns.CLASSES) do
+        if ns.HasBit(mask, info.bit) then
+            local name = L[info.label] or info.token
+            if colored then
+                parts[#parts + 1] = "|cff" .. ns.GetClassColorHex(info.token) .. name .. "|r"
+            else
+                parts[#parts + 1] = name
+            end
+        end
+    end
+    if #parts == 0 then return nil end
+    return table.concat(parts, ", ")
+end
 
 function ns.NormalizeClassToken(tok)
     if type(tok) ~= "string" or tok == "" then return "" end
@@ -527,12 +625,18 @@ function ns.FormatGuildAnnouncement(ev, roster)
         when = date("%Y-%m-%d %H:%M", ev.startTs)
     end
     local size = ns.GetEventMaxSize(ev)
-    local countPart = size and string.format("%d/%d", #roster.yes, size) or tostring(#roster.yes)
+    local activeCount = #roster.confirmed
+    local countPart = size and string.format("%d/%d", activeCount, size) or tostring(activeCount)
     local rolesPart = string.format("%d%s %d%s %d%s",
         roster.roleCounts[ns.ROLE_TANK] or 0, L.ROLE_TANK_SHORT,
         roster.roleCounts[ns.ROLE_HEAL] or 0, L.ROLE_HEAL_SHORT,
         roster.roleCounts[ns.ROLE_DPS] or 0, L.ROLE_DPS_SHORT)
     local line = string.format("[ScheduleWoW] %s - %s (%s: %s) - %s", title, when, countPart, rolesPart, L.ANNOUNCE_HINT)
+    local wantedText = ns.FormatWantedClasses(ev.wantedClasses, false)
+    if wantedText then
+        local extra = " - " .. string.format(L.ANNOUNCE_CLASSES, wantedText)
+        if #line + #extra <= ANNOUNCE_MAX_BYTES then line = line .. extra end
+    end
     if ev.note and ev.note ~= "" then
         local extra = " - " .. ev.note -- never "|": SendChatMessage refuses it as an escape code
         if #line + #extra <= ANNOUNCE_MAX_BYTES then line = line .. extra end
@@ -552,11 +656,16 @@ function ns.FormatDiscordExport(ev, roster)
     roster = roster or ns:GetEventRoster(ev.id)
     local title = NoDiscordMentions(TitleWithLevel(ev))
     local size = ns.GetEventMaxSize(ev)
-    local head = size and string.format("**%s** (%d/%d)", title, #roster.yes, size) or string.format("**%s** (%d)", title, #roster.yes)
+    local activeCount = #roster.confirmed
+    local head = size and string.format("**%s** (%d/%d)", title, activeCount, size) or string.format("**%s** (%d)", title, activeCount)
     local lines = {
         head,
         string.format("<t:%d:F> - <t:%d:t> (<t:%d:R>)", ev.startTs, ev.endTs, ev.startTs),
     }
+    local wantedText = ns.FormatWantedClasses(ev.wantedClasses, false)
+    if wantedText then
+        lines[#lines + 1] = string.format(L.DISCORD_WANTED_CLASSES, wantedText)
+    end
     if ev.note and ev.note ~= "" then
         lines[#lines + 1] = "> " .. NoDiscordMentions(ev.note)
     end
@@ -573,6 +682,9 @@ function ns.FormatDiscordExport(ev, roster)
         if #list > 0 then
             lines[#lines + 1] = string.format("- **%s (%d):** %s", L[roleInfo.label], #list, JoinPlayers(list))
         end
+    end
+    if ev.approval and #roster.pending > 0 then
+        lines[#lines + 1] = string.format("- **%s (%d):** %s", L.STATUS_PENDING, #roster.pending, JoinPlayers(roster.pending))
     end
     if #roster.maybe > 0 then
         lines[#lines + 1] = string.format("- **%s (%d):** %s", L.STATUS_MAYBE, #roster.maybe, JoinPlayers(roster.maybe))
@@ -892,6 +1004,16 @@ function ns:ValidEvent(ev)
     if not ns.IsFiniteInt(level) or level < 0 or level > 100 then return false end
     if ev.class ~= nil and type(ev.class) ~= "string" then return false end
     if ev.updatedAt ~= nil and (not ns.IsFiniteInt(ev.updatedAt) or ev.updatedAt < 0) then return false end
+    if ev.approval ~= nil and type(ev.approval) ~= "boolean" then return false end
+    if ev.wantedClasses ~= nil and (not ns.IsFiniteInt(ev.wantedClasses) or ev.wantedClasses < 0 or ev.wantedClasses > ns.ALL_WANTED_CLASSES) then
+        return false
+    end
+    if ev.accepted ~= nil then
+        if type(ev.accepted) ~= "table" or #ev.accepted > ns.MAX_EVENT_ACCEPTED then return false end
+        for _, name in ipairs(ev.accepted) do
+            if not ns.ValidOwnerName(name) then return false end
+        end
+    end
     local now = GetServerTime()
     if ev.startTs > now + ns.MAX_AHEAD + 86400 then return false end
     if ev.endTs < now - ns.KEEP_AFTER_END then return false end
@@ -983,17 +1105,54 @@ function ns:ApplyEvent(ev, sender, isRelay)
     local cur = events[ev.id]
     if cur then
         if cur.author ~= ev.author then return false, "author mismatch" end
-        -- Same revision relayed by a v0.4 client loses the extra instances (it only knows
-        -- 12 fields): a complete copy of that exact revision may fill them back in, provided
-        -- the update is direct from the author or the stored copy itself came via relay.
+        -- Same revision relayed by an older client loses trailing fields (v0.4 drops extras,
+        -- v0.4-v1.1 drop approval / wantedClasses / accepted): a complete copy of that exact
+        -- revision may fill them back in, provided the update is direct from the author or the
+        -- stored copy itself came via relay.
         if cur.rev == ev.rev and not cur.deleted and not ev.deleted
             and (not isRelay or cur._fromRelay)
-            and #(cur.extraInstances or {}) == 0 and cur.instanceId == ev.instanceId
+            and cur.instanceId == ev.instanceId
             and cur.startTs == ev.startTs and cur.endTs == ev.endTs then
-            local extras = ns.NormalizeExtraInstances(cur.instanceId, ev.extraInstances)
-            if #extras > 0 then
-                cur.extraInstances = extras
-                if isRelay and cur.author == self.me then cur.viaRelay = true end
+            local repaired = false
+            local prev = nil
+            local function Snapshot()
+                if not prev then
+                    prev = {
+                        id = cur.id, author = cur.author, instanceId = cur.instanceId,
+                        extraInstances = cur.extraInstances, title = cur.title,
+                        startTs = cur.startTs, endTs = cur.endTs, deleted = cur.deleted,
+                        approval = cur.approval, wantedClasses = cur.wantedClasses, accepted = cur.accepted,
+                    }
+                end
+            end
+            if #(cur.extraInstances or {}) == 0 then
+                local extras = ns.NormalizeExtraInstances(cur.instanceId, ev.extraInstances)
+                if #extras > 0 then
+                    Snapshot()
+                    cur.extraInstances = extras
+                    repaired = true
+                end
+            end
+            local curHasV12 = (cur.approval == true) or ((cur.wantedClasses or 0) > 0) or (#(cur.accepted or {}) > 0)
+            local evApproval = ev.approval and true or false
+            local evWanted = ns.NormalizeWantedClasses(ev.wantedClasses)
+            local evAccepted = evApproval and ns.NormalizeAccepted(ev.accepted) or {}
+            local evHasV12 = evApproval or (evWanted > 0) or (#evAccepted > 0)
+            if not curHasV12 and evHasV12 then
+                Snapshot()
+                cur.approval = evApproval
+                cur.wantedClasses = evWanted
+                cur.accepted = evAccepted
+                repaired = true
+            end
+            if repaired then
+                if not isRelay then
+                    cur._fromRelay = nil
+                    cur.viaRelay = nil
+                elseif cur.author == self.me then
+                    cur.viaRelay = true
+                end
+                if prev then ns.Alerts:OnEventChanged(prev, cur) end
                 return true
             end
         end
@@ -1016,6 +1175,9 @@ function ns:ApplyEvent(ev, sender, isRelay)
     ev.extraInstances = ns.NormalizeExtraInstances(ev.instanceId, ev.extraInstances)
     ev.title = ns.SanitizeText(ev.title, ns.MAX_TITLE_LEN)
     ev.note = ns.SanitizeText(ev.note, ns.MAX_NOTE_LEN)
+    ev.approval = ev.approval and true or false
+    ev.wantedClasses = ns.NormalizeWantedClasses(ev.wantedClasses)
+    ev.accepted = ev.approval and ns.NormalizeAccepted(ev.accepted) or {}
     ev.deleted = ev.deleted and true or false
     ev.updatedAt = ev.updatedAt or ev.rev
     ev.viaRelay = (isRelay and ev.author == self.me) or nil
@@ -1106,12 +1268,17 @@ local function AlertDate(ts)
     return ns.Theme.DayHeader(ts) .. " " .. ns.Theme.HM(ts)
 end
 
+local function IsConfirmedFor(ev, name)
+    return (not ev.approval) or ns.IsEventAccepted(ev, name)
+end
+
 -- `old` was just replaced by `new` (a live change, or one made while I was offline). Changes made
 -- in a row end up in one line: an organizer cannot fill my chat by moving an event back and forth.
 local pendingChange = {} -- event id -> the record before the first of these changes
 function Alerts:OnEventChanged(old, new)
     if ns.demoStore or old.deleted or new.author == ns.me or pendingChange[new.id] then return end
-    if not new.deleted and new.startTs == old.startTs then return end
+    local confirmChanged = (not new.deleted) and new.approval and (IsConfirmedFor(old, ns.me) ~= IsConfirmedFor(new, ns.me))
+    if not new.deleted and new.startTs == old.startTs and not confirmChanged then return end
     -- Checked now: Prune drops the check-ins of a cancelled event, maybe before the delay ends.
     local rv = MyAnswer(new.id)
     if not rv or rv.status ~= "yes" then return end
@@ -1128,8 +1295,21 @@ function Alerts:ShowChange(old, new)
     if self:IsOff() or old.endTs <= GetServerTime() then return end
     if new.deleted then
         ns.Feedback(string.format(L.ALERT_CANCELLED, ns.GetEventTitle(old), AlertDate(old.startTs), new.author), "error")
-    elseif new.startTs ~= old.startTs then
+        return
+    end
+    if new.startTs ~= old.startTs then
         ns.Feedback(string.format(L.ALERT_MOVED, ns.GetEventTitle(new), AlertDate(new.startTs), AlertDate(old.startTs)), "info")
+    end
+    local rv = MyAnswer(new.id)
+    if new.approval and rv and rv.status == "yes" then
+        local wasConf = IsConfirmedFor(old, ns.me)
+        local nowConf = IsConfirmedFor(new, ns.me)
+        if not wasConf and nowConf then
+            ns.Feedback(string.format(L.ALERT_CONFIRMED, ns.GetEventTitle(new), AlertDate(new.startTs)), "success")
+            self:PlaySound()
+        elseif wasConf and not nowConf then
+            ns.Feedback(string.format(L.ALERT_UNCONFIRMED, ns.GetEventTitle(new), AlertDate(new.startTs)), "info")
+        end
     end
 end
 
@@ -1169,7 +1349,7 @@ function Alerts:Tick()
                 week = week + 1
                 if not rv then open = open + 1 end
             end
-            if not self:IsOff() and rv and rv.status == "yes" and left <= REMIND_BEFORE and shown[rv.id] ~= ev.startTs then
+            if not self:IsOff() and rv and rv.status == "yes" and IsConfirmedFor(ev, ns.me) and left <= REMIND_BEFORE and shown[rv.id] ~= ev.startTs then
                 shown[rv.id] = ev.startTs
                 if rv.updatedAt < ev.startTs - REMIND_BEFORE then -- not when I have just signed up
                     ns.Feedback(string.format(L.ALERT_SOON, ns.GetEventTitle(ev), math.ceil(left / 60), ns.Theme.HM(ev.startTs)), "info")
@@ -1524,6 +1704,9 @@ function ns:AddEvent(opts)
     local classToken, level = ns.GetPlayerMeta()
     local rev = self:NextRev()
     local id = self.me .. "@" .. rev
+    local approval = opts.approval and true or false
+    local wantedClasses = ns.NormalizeWantedClasses(opts.wantedClasses)
+    local accepted = approval and ns.NormalizeAccepted(opts.accepted) or {}
     local ev = {
         id = id,
         author = self.me,
@@ -1535,6 +1718,9 @@ function ns:AddEvent(opts)
         startTs = startTs,
         endTs = endTs,
         note = ns.SanitizeText(opts.note, ns.MAX_NOTE_LEN),
+        approval = approval,
+        wantedClasses = wantedClasses,
+        accepted = accepted,
         rev = rev,
         deleted = false,
         updatedAt = now,
@@ -1596,6 +1782,27 @@ function ns:UpdateEvent(evOrId, opts)
         endTs = startTs + ns.MAX_EVENT_LEN
     end
 
+    local wasApproval = ev.approval and true or false
+    local approval = wasApproval
+    if opts.approval ~= nil then approval = opts.approval and true or false end
+    local wantedClasses = opts.wantedClasses ~= nil
+        and ns.NormalizeWantedClasses(opts.wantedClasses)
+        or ns.NormalizeWantedClasses(ev.wantedClasses)
+    local accepted
+    if approval then
+        accepted = ns.NormalizeAccepted(opts.accepted ~= nil and opts.accepted or ev.accepted)
+        if not wasApproval then
+            local rsvps = self:RSVPs()
+            local myRv = rsvps and rsvps[ev.id .. "|" .. self.me]
+            if myRv and not myRv.deleted and myRv.status == "yes" then
+                accepted[#accepted + 1] = self.me
+                accepted = ns.NormalizeAccepted(accepted)
+            end
+        end
+    else
+        accepted = {}
+    end
+
     local classToken, level = ns.GetPlayerMeta()
     ev.instanceId = instanceId
     ev.extraInstances = extraInstances
@@ -1605,6 +1812,9 @@ function ns:UpdateEvent(evOrId, opts)
     if opts.note ~= nil then
         ev.note = ns.SanitizeText(opts.note, ns.MAX_NOTE_LEN)
     end
+    ev.approval = approval
+    ev.wantedClasses = wantedClasses
+    ev.accepted = accepted
     ev.class = classToken
     ev.level = level
     ev.rev = self:NextRev()
@@ -1612,6 +1822,53 @@ function ns:UpdateEvent(evOrId, opts)
     ev.viaRelay = nil
     ev._fromRelay = nil
 
+    if self.Comm then self.Comm:BroadcastEvents({ ev }) end
+    self:Refresh()
+    return ev
+end
+
+function ns:SetEventAccepted(evOrId, playerName, isAccepted)
+    local events = self:Events()
+    if not events then return nil, "no_guild" end
+    local ev = events[type(evOrId) == "table" and evOrId.id or evOrId]
+    if not ev or ev.deleted then return nil, "not_found" end
+    if ev.author ~= self.me then
+        ns.Print(L.EVENT_NOT_AUTHOR)
+        return nil, "not_author"
+    end
+    if not ev.approval then return nil, "not_approval" end
+    local norm = ns.Normalize(playerName)
+    if not norm or not ns.ValidOwnerName(norm) then return nil, "bad_player" end
+    local now = GetServerTime()
+    if ev.endTs <= now then
+        ns.Print(L.PAST)
+        return nil, "past"
+    end
+
+    local want = isAccepted and true or false
+    local cur = ns.IsEventAccepted(ev, norm)
+    if cur == want then return ev end
+
+    local list = ns.NormalizeAccepted(ev.accepted)
+    if want then
+        if #list >= ns.MAX_EVENT_ACCEPTED then
+            ns.Feedback(L.QUOTA_REACHED, "error")
+            return nil, "quota"
+        end
+        list[#list + 1] = norm
+        ev.accepted = ns.NormalizeAccepted(list)
+    else
+        local kept = {}
+        for _, name in ipairs(list) do
+            if name ~= norm then kept[#kept + 1] = name end
+        end
+        ev.accepted = kept
+    end
+
+    ev.rev = self:NextRev()
+    ev.updatedAt = now
+    ev.viaRelay = nil
+    ev._fromRelay = nil
     if self.Comm then self.Comm:BroadcastEvents({ ev }) end
     self:Refresh()
     return ev
@@ -1660,7 +1917,9 @@ function ns:SetMyRSVP(eventId, status, roles)
     if roles < 0 or roles > ns.ALL_ROLES then roles = 0 end
 
     local id = eventId .. "|" .. self.me
-    if not rsvps[id] and OverQuota(rsvps, "player", self.me, ns.MAX_RSVPS_PER_PLAYER)
+    local prevRv = rsvps[id]
+    local wasYes = prevRv and not prevRv.deleted and prevRv.status == "yes"
+    if not prevRv and OverQuota(rsvps, "player", self.me, ns.MAX_RSVPS_PER_PLAYER)
         and not EvictOldestTombstone(rsvps, "player", self.me) then
         ns.Feedback(L.QUOTA_REACHED, "error")
         return nil
@@ -1686,16 +1945,42 @@ function ns:SetMyRSVP(eventId, status, roles)
         self.db.lastRoles = roles
     end
     if self.Comm then self.Comm:BroadcastRSVPs({ rv }) end
+    -- Event creator is auto-confirmed when signing up as "yes" on their own approval event.
+    if status == "yes" and not wasYes and ev.approval and ev.author == self.me
+        and not ns.IsEventAccepted(ev, self.me) and ev.endTs > now then
+        local list = ns.NormalizeAccepted(ev.accepted)
+        if #list < ns.MAX_EVENT_ACCEPTED then
+            list[#list + 1] = self.me
+            ev.accepted = ns.NormalizeAccepted(list)
+            ev.rev = self:NextRev()
+            ev.updatedAt = now
+            ev.viaRelay = nil
+            ev._fromRelay = nil
+            if self.Comm then self.Comm:BroadcastEvents({ ev }) end
+        end
+    end
     self:Refresh()
     return rv
 end
 
 -- Computes deduplicated roster summary & role grouping for an event.
--- Each Present ("yes") player is counted once globally and placed in their primary
--- role group (Tank > Heal > DPS) while exposing flex counts for secondary roles.
+-- In open mode, every Signed up ("yes") player is confirmed; in approval mode, only players
+-- confirmed by the organizer count in `confirmed` / `byRole` / `roleCounts`, while the rest
+-- stay in `pending`.
 function ns:GetEventRoster(eventId)
+    local events = self:Events()
+    local ev = events and eventId and events[eventId] or nil
+    local approval = (ev and ev.approval == true) or false
+    local acceptedSet = {}
+    if approval and ev.accepted then
+        for _, name in ipairs(ev.accepted) do acceptedSet[name] = true end
+    end
     local roster = {
+        approval = approval,
+        acceptedSet = acceptedSet,
         yes = {},
+        confirmed = {},
+        pending = {},
         maybe = {},
         no = {},
         byRole = { [ns.ROLE_TANK] = {}, [ns.ROLE_HEAL] = {}, [ns.ROLE_DPS] = {} },
@@ -1703,6 +1988,8 @@ function ns:GetEventRoster(eventId)
         flexCounts = { [ns.ROLE_TANK] = 0, [ns.ROLE_HEAL] = 0, [ns.ROLE_DPS] = 0 },
         capabilityCounts = { [ns.ROLE_TANK] = 0, [ns.ROLE_HEAL] = 0, [ns.ROLE_DPS] = 0 },
         myRsvp = nil,
+        myConfirmed = false,
+        myPending = false,
     }
     local rsvps = self:RSVPs()
     if not rsvps or not eventId then return roster end
@@ -1712,6 +1999,11 @@ function ns:GetEventRoster(eventId)
             if rv.player == self.me then roster.myRsvp = rv end
             if rv.status == "yes" then
                 roster.yes[#roster.yes + 1] = rv
+                if not approval or acceptedSet[rv.player] then
+                    roster.confirmed[#roster.confirmed + 1] = rv
+                else
+                    roster.pending[#roster.pending + 1] = rv
+                end
             elseif rv.status == "maybe" then
                 roster.maybe[#roster.maybe + 1] = rv
             elseif rv.status == "no" then
@@ -1722,10 +2014,20 @@ function ns:GetEventRoster(eventId)
 
     local function SortByName(a, b) return a.player < b.player end
     table.sort(roster.yes, SortByName)
+    table.sort(roster.confirmed, SortByName)
+    table.sort(roster.pending, SortByName)
     table.sort(roster.maybe, SortByName)
     table.sort(roster.no, SortByName)
 
-    for _, rv in ipairs(roster.yes) do
+    if roster.myRsvp and roster.myRsvp.status == "yes" then
+        if not approval or acceptedSet[self.me] then
+            roster.myConfirmed = true
+        else
+            roster.myPending = true
+        end
+    end
+
+    for _, rv in ipairs(roster.confirmed) do
         local primary = ns.PrimaryRoleBit(rv.roles)
         if primary == 0 then primary = ns.ROLE_DPS end
         roster.byRole[primary][#roster.byRole[primary] + 1] = rv
@@ -2009,12 +2311,14 @@ function GroupInvite:InviteEventPresent(eventId)
     local ev = events and events[eventId]
     local maxSize = ns.GetEventMaxSize(ev)
     local isDungeon = (maxSize ~= nil and maxSize <= 5)
+    local approval = (ev and ev.approval == true) or false
 
     local roster = ns:GetEventRoster(eventId)
+    local source = approval and roster.confirmed or roster.yes
     local inGroupSet, currentSize = ns.GetCurrentGroupMembersSet()
     local toInvite = {}
     local skippedOffline = 0
-    for _, rv in ipairs(roster.yes) do
+    for _, rv in ipairs(source) do
         if rv.player ~= ns.me and not inGroupSet[rv.player] then
             if ns:IsPlayerOnline(rv.player) == false then
                 skippedOffline = skippedOffline + 1
@@ -2024,7 +2328,11 @@ function GroupInvite:InviteEventPresent(eventId)
         end
     end
     if #toInvite == 0 then
-        ns.Feedback(skippedOffline > 0 and L.INVITE_ALL_OFFLINE or L.INVITE_NONE, "info")
+        if approval then
+            ns.Feedback(skippedOffline > 0 and L.INVITE_CONFIRMED_ALL_OFFLINE or L.INVITE_CONFIRMED_NONE, "info")
+        else
+            ns.Feedback(skippedOffline > 0 and L.INVITE_ALL_OFFLINE or L.INVITE_NONE, "info")
+        end
         return 0
     end
 
@@ -2038,7 +2346,7 @@ function GroupInvite:InviteEventPresent(eventId)
             return 0
         end
         local grouped = {}
-        for _, list in ipairs({ roster.yes, roster.maybe }) do
+        for _, list in ipairs({ source, roster.maybe }) do
             for _, rv in ipairs(list) do
                 if inGroupSet[rv.player] then grouped[#grouped + 1] = rv end
             end
@@ -2056,9 +2364,9 @@ function GroupInvite:InviteEventPresent(eventId)
     if cappedForDungeon then
         ns.Feedback(string.format(L.INVITE_DUNGEON_CAP, totalToInvite), "info")
     elseif skippedOffline > 0 then
-        ns.Feedback(string.format(L.INVITE_STARTED_OFFLINE, totalToInvite, skippedOffline), "info")
+        ns.Feedback(string.format(approval and L.INVITE_CONFIRMED_STARTED_OFFLINE or L.INVITE_STARTED_OFFLINE, totalToInvite, skippedOffline), "info")
     else
-        ns.Feedback(string.format(L.INVITE_STARTED, totalToInvite), "info")
+        ns.Feedback(string.format(approval and L.INVITE_CONFIRMED_STARTED or L.INVITE_STARTED, totalToInvite), "info")
     end
 
     if self.needRaid then
@@ -2303,6 +2611,21 @@ local function RenameInStore(g, old, new)
     for _ in pairs(RekeyOwned(g.slots or {}, old, new)) do n = n + 1 end
     local evMap = RekeyOwned(g.events or {}, old, new)
     for _ in pairs(evMap) do n = n + 1 end
+    for _, ev in pairs(g.events or {}) do
+        if type(ev.accepted) == "table" and #ev.accepted > 0 then
+            local changed = false
+            for i, name in ipairs(ev.accepted) do
+                if name == old then
+                    ev.accepted[i] = new
+                    changed = true
+                end
+            end
+            if changed then
+                ev.accepted = ns.NormalizeAccepted(ev.accepted)
+                n = n + 1
+            end
+        end
+    end
     local rekeyed = {}
     for id, rv in pairs(g.rsvps or {}) do
         local eventId = evMap[rv.eventId] or rv.eventId

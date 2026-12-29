@@ -553,6 +553,22 @@ function Comm:BroadcastEvents(list)
     end
 end
 
+-- Confirming a roster is one click per player, and each full copy of a raid takes several frames:
+-- send the latest state once per window instead of once per click.
+local EVENT_COALESCE = 3
+local eventSoon = {}
+function Comm:BroadcastEventSoon(eventId)
+    if eventSoon[eventId] then return end
+    eventSoon[eventId] = true
+    local epoch = guildEpoch
+    C_Timer.After(EVENT_COALESCE, function()
+        eventSoon[eventId] = nil
+        local events = epoch == guildEpoch and ns:Events()
+        local ev = events and events[eventId]
+        if ev then Comm:BroadcastEvents({ ev }) end
+    end)
+end
+
 function Comm:BroadcastRSVPs(list)
     if IsInGuild and IsInGuild() then
         SendBatch("2C", EncodeRSVP, list, "GUILD")
@@ -563,6 +579,14 @@ end
 -- are still counted in my summary, or every peer would send them back to me at each hello.
 local function Sendable(rec, owner)
     return not (rec.viaRelay and owner == ns.me)
+end
+
+-- A guildmate who got my event while running v0.4-v1.1, or through one, holds the right revision
+-- without its approval / wanted classes, and summaries (id + rev) cannot tell. Only I can be sure
+-- of the full copy, so I send it at each login, mine or theirs. Open events have nothing to lose.
+local function MustResend(ev)
+    return ev.author == ns.me and not ev.deleted and Sendable(ev, ev.author)
+        and (ev.approval or (ev.wantedClasses or 0) > 0) and ev.endTs > GetServerTime()
 end
 
 -- Per-owner summary across all 3 collections:
@@ -693,6 +717,11 @@ function Comm:Hello(force)
     lastHello = now
     Dbg("hello: sending my summary to GUILD")
     self:SendSummary("GUILD")
+    local resend = {}
+    for _, ev in pairs(ns:Events() or {}) do
+        if MustResend(ev) then resend[#resend + 1] = ev end
+    end
+    self:BroadcastEvents(resend)
 end
 
 -- Nothing queued, pending or half received from the previous guild may reach the new one.
@@ -772,7 +801,8 @@ function Comm:Reconcile(sender, theirs, fromGuild, noRelay)
         local tRev = t and t.eRev or 0
         local tCnt = t and t.eCnt or 0
         local digDiff = t and t.eDig ~= nil and m and m.eDig ~= t.eDig
-        if CanSend(ev, ev.author) and (ev.rev > tRev or (m and tCnt < m.eCnt) or digDiff) then
+        if CanSend(ev, ev.author) and (ev.rev > tRev or (m and tCnt < m.eCnt) or digDiff
+            or (fromGuild and MustResend(ev))) then
             eventsToSend[#eventsToSend + 1] = ev
         end
     end

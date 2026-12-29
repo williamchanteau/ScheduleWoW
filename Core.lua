@@ -1238,6 +1238,17 @@ function ns:ApplyRSVP(rv, sender, isRelay)
     if not self.demoStore and rv.player == self.me and rv.rev > self.db.lastRev then
         self.db.lastRev = rv.rev
     end
+
+    -- A confirmed player who withdraws from my event gives the spot back: signing up again goes
+    -- through Pending, or they would take a spot I may have given to someone else.
+    if rv.player ~= self.me and (rv.deleted or rv.status == "no") then
+        local events = self:Events()
+        local ev = events and events[rv.eventId]
+        if ev and ev.author == self.me and ev.approval and not ev.deleted and not ev.viaRelay
+            and ev.endTs > GetServerTime() and ns.IsEventAccepted(ev, rv.player) then
+            self:SetEventAccepted(ev, rv.player, false)
+        end
+    end
     return true
 end
 
@@ -1277,7 +1288,10 @@ end
 local pendingChange = {} -- event id -> the record before the first of these changes
 function Alerts:OnEventChanged(old, new)
     if ns.demoStore or old.deleted or new.author == ns.me or pendingChange[new.id] then return end
-    local confirmChanged = (not new.deleted) and new.approval and (IsConfirmedFor(old, ns.me) ~= IsConfirmedFor(new, ns.me))
+    -- `old.approval` too: a copy relayed by a v0.4-v1.1 client looks open until the full one lands a
+    -- few seconds later. ShowChange then compares that one with what I knew before both.
+    local confirmChanged = (not new.deleted) and (old.approval or new.approval)
+        and (IsConfirmedFor(old, ns.me) ~= IsConfirmedFor(new, ns.me))
     if not new.deleted and new.startTs == old.startTs and not confirmChanged then return end
     -- Checked now: Prune drops the check-ins of a cancelled event, maybe before the delay ends.
     local rv = MyAnswer(new.id)
@@ -1869,7 +1883,7 @@ function ns:SetEventAccepted(evOrId, playerName, isAccepted)
     ev.updatedAt = now
     ev.viaRelay = nil
     ev._fromRelay = nil
-    if self.Comm then self.Comm:BroadcastEvents({ ev }) end
+    if self.Comm then self.Comm:BroadcastEventSoon(ev.id) end
     self:Refresh()
     return ev
 end
@@ -1945,8 +1959,9 @@ function ns:SetMyRSVP(eventId, status, roles)
         self.db.lastRoles = roles
     end
     if self.Comm then self.Comm:BroadcastRSVPs({ rv }) end
-    -- Event creator is auto-confirmed when signing up as "yes" on their own approval event.
-    if status == "yes" and not wasYes and ev.approval and ev.author == self.me
+    -- Event creator is auto-confirmed when signing up as "yes" on their own approval event. Not on
+    -- a copy that came through a third party: re-sending it would make it authentic (see ApplySlot).
+    if status == "yes" and not wasYes and ev.approval and ev.author == self.me and not ev.viaRelay
         and not ns.IsEventAccepted(ev, self.me) and ev.endTs > now then
         local list = ns.NormalizeAccepted(ev.accepted)
         if #list < ns.MAX_EVENT_ACCEPTED then
@@ -1954,8 +1969,6 @@ function ns:SetMyRSVP(eventId, status, roles)
             ev.accepted = ns.NormalizeAccepted(list)
             ev.rev = self:NextRev()
             ev.updatedAt = now
-            ev.viaRelay = nil
-            ev._fromRelay = nil
             if self.Comm then self.Comm:BroadcastEvents({ ev }) end
         end
     end

@@ -3936,6 +3936,149 @@ RunTest("36. Wanted classes & Approval UI: faction classes, confirmation, sharin
 end)
 
 ---------------------------------------------------------------------------
+-- TEST 37: v1.2 review fixes (peers updating from v1.1, false alerts, withdrawals, bursts, forged own events)
+---------------------------------------------------------------------------
+RunTest("37. v1.2 Review fixes (v1.1 peers updating, alerts through old relays, withdrawals, confirm bursts, forged own events)", function()
+    Bus:Reset()
+    local a = CreateClient({ name = "Alice Aube", class = "WARRIOR", level = 60, locale = "enUS" })
+    local b = CreateClient({ name = "Bruno Brume", class = "PRIEST", level = 60, locale = "enUS" })
+    local c = CreateClient({ name = "Clara Clair", class = "MAGE", level = 60, locale = "enUS" })
+    Bus.guildMembers = { a.name, b.name, c.name }
+    for _, cl in ipairs({ a, b, c }) do cl:FireEvent("GUILD_ROSTER_UPDATE") end
+    Bus:FlushAll()
+    local now = Bus.nowServer
+
+    -- What a v0.4-v1.1 client keeps (and relays) of a v1.2 event: same revision, 13 fields.
+    local function Strip(ev)
+        return {
+            id = ev.id, author = ev.author, class = ev.class, level = ev.level,
+            instanceId = ev.instanceId, extraInstances = {}, title = ev.title,
+            startTs = ev.startTs, endTs = ev.endTs, note = ev.note,
+            rev = ev.rev, deleted = false, updatedAt = ev.updatedAt,
+        }
+    end
+    local function CountLogs(cl, text)
+        local n = 0
+        for _, line in ipairs(cl.logs) do
+            if line:find(text, 1, true) then n = n + 1 end
+        end
+        return n
+    end
+    local function NewEvent(offset, opts)
+        opts = opts or {}
+        opts.instances = opts.instances or { "scholo" }
+        opts.startTs, opts.endTs = now + offset, now + offset + 7200
+        if opts.approval == nil then opts.approval = true end
+        local ev = a.ns:AddEvent(opts)
+        Bus:FlushAll()
+        return ev
+    end
+
+    -- a. Bruno updates from v1.1 after the event was sent: same revision, same digest, but no
+    -- approval / wanted classes in his copy. His next login gets the full copy from the organizer.
+    local ev = NewEvent(7200, { wantedClasses = a.ns.CLASS_BIT.MAGE })
+    b.ns:Events()[ev.id] = Strip(ev)
+    Bus:Advance(60)
+    b.ns.Comm:Hello(true)
+    Bus:FlushAll(400)
+    local copy = b.ns:Events()[ev.id]
+    assert(copy.approval and copy.wantedClasses == a.ns.CLASS_BIT.MAGE, "peer updated from v1.1 gets the v1.2 fields at login")
+    -- Same thing when the organizer is the one who logs in.
+    b.ns:Events()[ev.id] = Strip(ev)
+    Bus:Advance(60)
+    a.ns.Comm:Hello(true)
+    Bus:FlushAll(400)
+    assert(b.ns:Events()[ev.id].approval, "organizer login repairs peers already online")
+    -- Open events cost nothing: no event frame at all on a login where everybody is up to date.
+    a.ns:DeleteEvent(ev.id)
+    NewEvent(9000, { approval = false })
+    Bus:Advance(60)
+    local mark = #Bus.allSentPackets
+    a.ns.Comm:Hello(true)
+    b.ns.Comm:Hello(true)
+    Bus:FlushAll(400)
+    for i = mark + 1, #Bus.allSentPackets do
+        assert(not Bus.allSentPackets[i].msg:find("^2[Vv]~"), "open events are not re-sent at login")
+    end
+
+    -- b. Bruno is pending, goes offline, and a v1.1 guildmate relays the new revision first.
+    local ev2 = NewEvent(20000)
+    b.ns:SetMyRSVP(ev2.id, "yes", 2)
+    Bus:FlushAll()
+    local full = b.ns:Events()[ev2.id]
+    local later = Strip(full)
+    later.rev, later.updatedAt = full.rev + 5, full.updatedAt + 5
+    local complete = Strip(later)
+    complete.approval, complete.wantedClasses, complete.accepted = true, 0, {}
+    b.logs = {}
+    assert(b.ns:ApplyEvent(later, c.name, true), "stripped relay applied")
+    Bus:Advance(3)
+    assert(b.ns:ApplyEvent(complete, a.name, false), "full copy repairs it")
+    Bus:Advance(12)
+    Bus:FlushAll()
+    assert(CountLogs(b, "back to pending") == 0, "still pending: no false 'moved back to pending' alert")
+    -- Same path, but the organizer confirmed him meanwhile: that alert must not be lost.
+    local later2 = Strip(later)
+    later2.rev, later2.updatedAt = later.rev + 5, later.updatedAt + 5
+    local complete2 = Strip(later2)
+    complete2.approval, complete2.wantedClasses, complete2.accepted = true, 0, { b.name }
+    assert(b.ns:ApplyEvent(later2, c.name, true), "stripped relay applied")
+    Bus:Advance(3)
+    assert(b.ns:ApplyEvent(complete2, a.name, false), "full copy repairs it")
+    Bus:Advance(12)
+    Bus:FlushAll()
+    assert(CountLogs(b, "confirmed for") == 1, "confirmed while offline: alert shown despite the old relay")
+
+    -- c. A confirmed player who withdraws loses the spot: coming back means Pending again.
+    local ev3 = NewEvent(40000)
+    b.ns:SetMyRSVP(ev3.id, "yes", 2)
+    Bus:FlushAll()
+    assert(a.ns:SetEventAccepted(ev3.id, b.name, true), "confirm Bruno")
+    Bus:FlushAll()
+    assert(b.ns:GetEventRoster(ev3.id).myConfirmed, "Bruno confirmed")
+    b.ns:SetMyRSVP(ev3.id, "maybe", 2)
+    Bus:FlushAll()
+    b.ns:SetMyRSVP(ev3.id, "yes", 2)
+    Bus:FlushAll()
+    assert(b.ns:GetEventRoster(ev3.id).myConfirmed, "a detour through Maybe keeps the confirmation")
+    b.ns:SetMyRSVP(ev3.id, "no", 0)
+    Bus:FlushAll()
+    assert(not a.ns.IsEventAccepted(a.ns:Events()[ev3.id], b.name), "withdrawal clears the confirmation")
+    b.ns:SetMyRSVP(ev3.id, "yes", 2)
+    Bus:FlushAll()
+    assert(a.ns:GetEventRoster(ev3.id).confirmed[1] == nil and b.ns:GetEventRoster(ev3.id).myPending,
+        "signing up again goes through the organizer")
+
+    -- d. Confirming a whole raid in a row: the guild channel gets a few full copies, not one per click.
+    local raid = NewEvent(86400, { instances = { "ony" } })
+    mark = #Bus.allSentPackets
+    for i = 1, 40 do
+        assert(a.ns:SetEventAccepted(raid.id, string.format("Raider%02d Stormwind", i), true), "confirm " .. i)
+        Bus:Advance(0.5)
+    end
+    Bus:FlushAll(600)
+    local frames = 0
+    for i = mark + 1, #Bus.allSentPackets do
+        if Bus.allSentPackets[i].from == a.name and Bus.allSentPackets[i].channel == "GUILD" then frames = frames + 1 end
+    end
+    assert(#b.ns:Events()[raid.id].accepted == 40, "the 40 confirmations arrive")
+    assert(b.ns:Events()[raid.id].rev == raid.rev, "last revision arrives")
+    assert(frames <= 40, "confirm burst is coalesced, got " .. frames .. " guild frames")
+
+    -- e. An event in my own name that came through a third party is never re-sent as mine because I signed up.
+    local fake = {
+        id = a.name .. "@" .. (now + 1), author = a.name, class = "WARRIOR", level = 60,
+        instanceId = "scholo", extraInstances = {}, title = "", startTs = now + 50000, endTs = now + 57200,
+        note = "forged", approval = true, wantedClasses = 0, accepted = {},
+        rev = now + 1, deleted = false, updatedAt = now + 1,
+    }
+    assert(a.ns:ApplyEvent(fake, c.name, true) and a.ns:Events()[fake.id].viaRelay, "own event kept, marked as relayed")
+    a.ns:SetMyRSVP(fake.id, "yes", 1)
+    Bus:FlushAll()
+    assert(a.ns:Events()[fake.id].viaRelay and not b.ns:Events()[fake.id], "signing up does not vouch for a relayed event")
+end)
+
+---------------------------------------------------------------------------
 -- Summary
 ---------------------------------------------------------------------------
 print(string.format("\n=== ScheduleWoW Test Summary: %d passed, %d failed ===", passed, failed))
